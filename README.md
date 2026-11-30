@@ -165,6 +165,24 @@ ros2 launch nav2_stack autonomous_trials.launch.py bag_dir:=/path/to/new_bag_dir
     train_from_scratch:=true terrain_gp:=true
 ```
 
+The four 50-trajectory comparison runs (GP vs lawnmower waypoints, terrain NN vs kinematics).
+Use a new, empty `bag_dir` for each:
+```bash
+# GP waypoints, terrain NN trained from scratch, asynchronous training
+ros2 launch nav2_stack autonomous_trials.launch.py bag_dir:=/path/to/bag_dir train_from_scratch:=true terrain_nn:=true async_training:=true n_trajectories:=50 waypoint_mode:=gp
+
+# GP waypoints, kinematics only (from_scratch_n_bootstrap:=1000 = never trains)
+ros2 launch nav2_stack autonomous_trials.launch.py bag_dir:=/path/to/bag_dir train_from_scratch:=true from_scratch_n_bootstrap:=1000 n_trajectories:=50 waypoint_mode:=gp
+
+# Lawnmower waypoints, terrain NN trained from scratch, asynchronous training
+ros2 launch nav2_stack autonomous_trials.launch.py bag_dir:=/path/to/bag_dir train_from_scratch:=true terrain_nn:=true async_training:=true n_trajectories:=50 waypoint_mode:=lawnmower
+
+# Lawnmower waypoints, kinematics only
+ros2 launch nav2_stack autonomous_trials.launch.py bag_dir:=/path/to/bag_dir train_from_scratch:=true from_scratch_n_bootstrap:=1000 n_trajectories:=50 waypoint_mode:=lawnmower
+```
+- A run can be resumed with the same command after a crash (e.g. a Zenoh router failure): first
+  delete the empty or partial last `bag_NN/` and its `traj_NN_*.csv`, then relaunch.
+
 Other behavior:
 - If `bag_dir` has no `initial_bag` yet, one is collected automatically by driving to the
   origin `(0,0)` first — no need to separately do the "Before the first run" step below.
