@@ -11,13 +11,19 @@ This helper detects exactly that condition and drives the rover out:
      (arcs R = ARC_RADIUS). A candidate is valid if its swept footprint never
      reaches an obstacle other than the one(s) it already touches, never
      overlaps them more than it does now, and becomes un-stuck within
-     MAX_DIST. The valid one with the most clearance at the point where it
-     becomes un-stuck wins -- at a wall that is the arc turning away from it.
-     No valid candidate -> no escape.
-  3. drive it at SPEED, asking the planner every STEP whether it can plan to
-     the goal again; stop as soon as it can (or on MAX_DIST / TIMEOUT / a new
-     obstacle ahead), so Nav2 takes over with as little extra driving as
-     possible.
+     MAX_DIST. Past that free point it backs off further (11/30): on along the
+     same motion until the footprint is RETREAT_CLEARANCE from every obstacle,
+     staying free, at most RETREAT_MAX_DIST in total. The valid one that gets
+     the most clearance (up to RETREAT_CLEARANCE) wins, ties -> the shorter
+     drive -- at a wall that is the arc turning away from it. No valid
+     candidate -> no escape.
+  3. drive it at SPEED, open loop (no controller, no dynamics model), until
+     the rover is free AND RETREAT_CLEARANCE clear (or at the candidate's
+     back-off distance), or on RETREAT_MAX_DIST / TIMEOUT / a new obstacle
+     ahead. Before 11/30 it stopped as soon as the planner could plan again
+     (0.05-0.4 m): with the first from-scratch NN models (11/30, trials 6-8)
+     MPPI put the rover back into the wall 2-4 s later, every time. The
+     planner is still asked every STEP; that only goes into the log.
 
 The caller supplies a node that is NOT in a persistent executor (this spins
 it; see CLAUDE.md) and a get_pose() -> (x, y, yaw) or None, kept current by
@@ -41,12 +47,13 @@ FOOTPRINT_HALF_L = 0.37     # m, nav2_param2.yaml footprint [[0.37, 0.23], ...]
 FOOTPRINT_HALF_W = 0.23
 SPEED = 0.10                # m/s
 ARC_RADIUS = 2.0            # m, for the arc candidates
-MAX_DIST = 1.0              # m driven at most
-STEP = 0.05                 # m driven between "can Nav2 plan?" checks
-TIMEOUT = 15.0              # s
+MAX_DIST = 1.0              # m: a candidate must be free within this
+RETREAT_CLEARANCE = 0.5     # m: after getting free, back off until the footprint is this far from any obstacle
+RETREAT_MAX_DIST = 1.0      # m driven at most in total (getting free + backing off)
+STEP = 0.05                 # m driven between "can Nav2 plan?" checks (log only)
+TIMEOUT = 20.0              # s (1.0 m at SPEED = 10 s)
 SWEEP_DS = 0.02             # m, candidate sweep resolution
 OVERLAP_TOL = 2             # footprint samples allowed above the starting overlap (discretisation)
-CLEARANCE_LOOKAHEAD = 0.3   # m past the free point where a candidate's clearance is judged
 CANDIDATES = [(g, k, f'{"forward" if g > 0 else "backward"} {name}')
               for g in (1, -1)
               for k, name in ((0.0, 'straight'), (1.0 / ARC_RADIUS, 'arc left'),
@@ -145,27 +152,36 @@ class Escaper:
         return (x + (math.sin(yaw + k * s) - math.sin(yaw)) / k,
                 y - (math.cos(yaw + k * s) - math.cos(yaw)) / k, yaw + k * s)
 
-    def _lookahead_clearance(self, pose, gear, k, s_free, n0, labels0):
-        """Clearance a little past the free point (right at it every candidate
-        still hugs the obstacle), as far as the candidate stays safe: this is
-        what prefers turning away from a wall over sliding along it."""
+    def _retreat(self, pose, gear, k, s_free, n0, labels0):
+        """Back-off past the free point: on along the candidate until the
+        footprint is RETREAT_CLEARANCE from every obstacle, as long as it stays
+        free and touches nothing new, at most RETREAT_MAX_DIST in total.
+        Returns (distance, clearance there); if it never gets that clear, the
+        point with the most clearance. This is also what prefers turning away
+        from a wall over sliding along it."""
         best_s = s_free
-        s = s_free + SWEEP_DS
-        while s <= s_free + CLEARANCE_LOOKAHEAD + 1e-9:
-            n, labels = self._overlap(self._along(pose, gear, k, s))
-            if labels - labels0 or n > n0 + OVERLAP_TOL:
-                break
-            best_s = s
+        best_c = self._clearance(self._along(pose, gear, k, s_free))
+        s = s_free
+        while best_c < RETREAT_CLEARANCE and s + SWEEP_DS <= RETREAT_MAX_DIST + 1e-9:
             s += SWEEP_DS
-        return self._clearance(self._along(pose, gear, k, best_s))
+            p = self._along(pose, gear, k, s)
+            n, labels = self._overlap(p)
+            if labels - labels0 or n > n0 + OVERLAP_TOL or self.is_stuck(p):
+                break
+            c = self._clearance(p)
+            if c > best_c + 1e-9:
+                best_s, best_c = s, c
+        return best_s, best_c
 
     def choose(self, pose):
         """Evaluate the escape candidates. Returns (best or None, all results);
-        a result is dict(name, gear, k, valid, dist, clearance, reason)."""
+        a result is dict(name, gear, k, valid, dist (free point), retreat
+        (back-off end), clearance (there), reason)."""
         n0, labels0 = self._overlap(pose)
         results = []
         for gear, k, name in CANDIDATES:
-            r = dict(name=name, gear=gear, k=k, valid=False, dist=None, clearance=None, reason='')
+            r = dict(name=name, gear=gear, k=k, valid=False, dist=None, retreat=None,
+                     clearance=None, reason='')
             s = SWEEP_DS
             while s <= MAX_DIST + 1e-9:
                 p = self._along(pose, gear, k, s)
@@ -177,8 +193,8 @@ class Escaper:
                     r['reason'] = f'drives further into the obstacle at {s:.2f} m'
                     break
                 if not self.is_stuck(p):
-                    r.update(valid=True, dist=s, clearance=self._lookahead_clearance(
-                        pose, gear, k, s, n0, labels0))
+                    s_ret, clr = self._retreat(pose, gear, k, s, n0, labels0)
+                    r.update(valid=True, dist=s, retreat=s_ret, clearance=clr)
                     break
                 s += SWEEP_DS
             else:
@@ -187,8 +203,9 @@ class Escaper:
         valid = [r for r in results if r['valid']]
         if not valid:
             return None, results
-        # most clearance; ties (within 2 cm) -> shorter, then straight
-        best = max(valid, key=lambda r: (round(r['clearance'] / 0.02), -r['dist'], r['k'] == 0.0))
+        # most clearance up to RETREAT_CLEARANCE; ties (within 2 cm) -> shorter drive, then straight
+        best = max(valid, key=lambda r: (round(min(r['clearance'], RETREAT_CLEARANCE) / 0.02),
+                                         -r['retreat'], r['k'] == 0.0))
         return best, results
 
     # ── driving ──────────────────────────────────────────────────────────────
@@ -222,59 +239,69 @@ class Escaper:
             return False, 'not stuck'
         best, results = self.choose(pose)
         summary = '; '.join(
-            f"{r['name']}: " + (f"free after {r['dist']:.2f} m, clearance {r['clearance']:.2f} m"
-                                if r['valid'] else r['reason']) for r in results)
+            f"{r['name']}: " + (f"free after {r['dist']:.2f} m, {r['clearance']:.2f} m clear "
+                                f"at {r['retreat']:.2f} m" if r['valid'] else r['reason'])
+            for r in results)
         if best is None:
             self.log.warn(f'escape: stuck at ({pose[0]:.2f}, {pose[1]:.2f}) but no safe way out '
                           f'-- not escaping. [{summary}]')
             return False, 'no valid escape motion'
         self.log.warn(f"escape: stuck at ({pose[0]:.2f}, {pose[1]:.2f}), driving {best['name']} "
-                      f"(free after ~{best['dist']:.2f} m). [{summary}]")
-        if not self.plan_ac.wait_for_server(timeout_sec=5.0):
-            return False, 'planner action unavailable'
+                      f"(free after ~{best['dist']:.2f} m, backing off to ~{best['retreat']:.2f} m, "
+                      f"{best['clearance']:.2f} m clear). [{summary}]")
+        planner_up = self.plan_ac.wait_for_server(timeout_sec=5.0)
 
         vx = SPEED * best['gear']
         wz = vx * best['k']
         n0, labels0 = self._overlap(pose)
-        start, last = pose, pose
+        last = pose
         driven, next_check = 0.0, STEP
         t0 = time.monotonic()
         plan_fut = result_fut = None
+        plan_ok_at = None   # m driven when the planner first could plan again (log only)
         outcome = None
         while outcome is None:
             self._cmd(vx, wz)
             rclpy.spin_once(self.node, timeout_sec=0.05)
             p = self.get_pose()
+            free = p is not None and not self.is_stuck(p)
             if p is not None:
                 driven += math.hypot(p[0] - last[0], p[1] - last[1])
                 last = p
                 n, labels = self._overlap(p)
                 if labels - labels0 or n > n0 + OVERLAP_TOL:
-                    outcome = (False, 'stopped: would touch another obstacle / drive further in')
+                    outcome = (free, f'stopped after {driven:.2f} m: would touch another obstacle / '
+                                     f'drive further in' + (' (free)' if free else ''))
                     break
-            # ask the planner whether Nav2 can take over again
-            if plan_fut is None and result_fut is None and driven >= next_check:
-                next_check = driven + STEP
-                plan_fut = self.plan_ac.send_goal_async(self._plan_goal(goal_xy))
-            if plan_fut is not None and plan_fut.done():
-                handle = plan_fut.result()
-                plan_fut = None
-                if handle is not None and handle.accepted:
-                    result_fut = handle.get_result_async()
-            if result_fut is not None and result_fut.done():
-                res = result_fut.result()
-                result_fut = None
-                if res is not None and res.status == GoalStatus.STATUS_SUCCEEDED and \
-                        res.result.path.poses and p is not None and not self.is_stuck(p):
-                    # the planner can plan again AND the footprint is clear of the
-                    # obstacle, so the controller can start too
-                    outcome = (True, f'Nav2 can plan again after {driven:.2f} m')
-            if driven >= MAX_DIST:
-                outcome = (False, f'gave up after {driven:.2f} m')
+            # ask the planner whether Nav2 could take over (log only)
+            if planner_up and plan_ok_at is None:
+                if plan_fut is None and result_fut is None and driven >= next_check:
+                    next_check = driven + STEP
+                    plan_fut = self.plan_ac.send_goal_async(self._plan_goal(goal_xy))
+                if plan_fut is not None and plan_fut.done():
+                    handle = plan_fut.result()
+                    plan_fut = None
+                    if handle is not None and handle.accepted:
+                        result_fut = handle.get_result_async()
+                if result_fut is not None and result_fut.done():
+                    res = result_fut.result()
+                    result_fut = None
+                    if res is not None and res.status == GoalStatus.STATUS_SUCCEEDED and \
+                            res.result.path.poses and free:
+                        plan_ok_at = driven
+            # free AND backed off: RETREAT_CLEARANCE clear, or at the candidate's back-off distance
+            if free and (driven >= best['retreat'] - 1e-3
+                         or self._clearance(p) >= RETREAT_CLEARANCE):
+                outcome = (True, f'free and {self._clearance(p):.2f} m clear after {driven:.2f} m')
+            elif driven >= RETREAT_MAX_DIST:
+                outcome = (free, f'{"free" if free else "gave up"} after {driven:.2f} m')
             elif time.monotonic() - t0 > TIMEOUT:
-                outcome = (False, f'gave up after {TIMEOUT:.0f} s ({driven:.2f} m)')
+                outcome = (free, f'{"free" if free else "gave up"} after {TIMEOUT:.0f} s '
+                                 f'({driven:.2f} m)')
         for _ in range(3):
             self._cmd(0.0, 0.0)
             rclpy.spin_once(self.node, timeout_sec=0.05)
-        self.log.warn(f"escape ({best['name']}): {outcome[1]}")
-        return outcome
+        msg = outcome[1] + (f'; Nav2 could plan again after {plan_ok_at:.2f} m'
+                            if plan_ok_at is not None else '')
+        self.log.warn(f"escape ({best['name']}): {msg}")
+        return outcome[0], msg
