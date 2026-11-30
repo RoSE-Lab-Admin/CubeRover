@@ -23,6 +23,38 @@ OptiTrack:
 ./optitrack.sh
 ```
 
+**Clock sync and Zenoh restart (all devices).** Do this at the start of a session, after a
+reboot, or when Zenoh fails mid-run ("Unable to connect to a Zenoh router", rover not moving,
+`check_nav2_ready: planner_server not active yet`). Always the workstation (Slade,
+192.168.2.10) first.
+
+1. Clock sync. On Slade (the time server):
+   ```bash
+   sudo systemctl restart chrony
+   ss -uln | grep ':123 '          # must show 0.0.0.0:123
+   ```
+   On the Pi and the NUC:
+   ```bash
+   sudo systemctl restart chrony
+   sudo chronyc makestep           # step now instead of slewing for ~30 min
+   chronyc sources -v              # 192.168.2.10 should be marked ^*
+   chronyc tracking                # "System time" should be a few ms
+   ```
+   `^?` for 192.168.2.10 means the client can't reach Slade: restart chrony on Slade again,
+   then repeat on the client.
+
+2. Zenoh routers. On Slade first, then the Pi (and the NUC if
+   `systemctl list-units --all | grep -i zenoh` lists a router there):
+   ```bash
+   sudo systemctl restart zenoh-router.service
+   ```
+
+3. Check on Slade:
+   ```bash
+   ros2 topic list | grep -E "dynamic_joint_states|cmd_vel_out"   # rover topics are back
+   clockcheck                                                      # rover clock offset well under 0.1 s
+   ```
+
 ---
 
 ### Autonomous trials (one command, N trials)
