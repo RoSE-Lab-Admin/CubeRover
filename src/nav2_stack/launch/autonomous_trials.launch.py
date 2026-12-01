@@ -105,6 +105,7 @@ def launch_setup(context):
             '--lawnmower-approach-length', LaunchConfiguration('lawnmower_approach_length'),
             '--lawnmower-clearance', LaunchConfiguration('lawnmower_clearance'),
             '--record-markers', LaunchConfiguration('record_markers'),
+            '--record-camera', LaunchConfiguration('record_camera'),
             '--lawnmower-cusp-tail', LaunchConfiguration('lawnmower_cusp_tail'),
             '--lawnmower-cusp-tail-before', LaunchConfiguration('lawnmower_cusp_tail_before'),
             '--lawnmower-momentum-zone', LaunchConfiguration('lawnmower_momentum_zone'),
@@ -224,6 +225,10 @@ def generate_launch_description():
         DeclareLaunchArgument('record_markers', default_value='false',
                               description='also record every OptiTrack marker of the rigid body in '
                                           'the trial bags (rigid body -> base_link calibration check)'),
+        DeclareLaunchArgument('record_camera', default_value='false',
+                              description='also record the front mast camera in the trial bags: '
+                                          '/mastcam/front/{color,depth} compressed images + camera_info '
+                                          'and the depth->colour extrinsics'),
         DeclareLaunchArgument('lawnmower_cusp_tail', default_value='-1.0',
                               description='lawnmower_drive zigzag / zigzag_heading: override GridBasedCustom '
                                           'cusp_tail_length (m) for the run; < 0 (default) = keep the yaml '

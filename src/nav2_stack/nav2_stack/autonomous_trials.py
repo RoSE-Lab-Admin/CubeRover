@@ -75,6 +75,13 @@ BAG_TOPICS = [
 # (scripts/rover_calibration) be checked / redone from a trial, and shows mislabelled or moved markers
 MARKER_TOPIC_REGEX = r"/FitRosey_passive/marker[0-9]+/pose"
 RECORD_MARKERS = False   # set from --record-markers in main()
+# --record-camera: also the front mast camera (RealSense colour + depth, compressed), off by default
+CAMERA_TOPICS = [
+    "/mastcam/front/color/camera_info", "/mastcam/front/color/image_raw/compressed",
+    "/mastcam/front/depth/camera_info", "/mastcam/front/depth/image_rect_raw/compressedDepth",
+    "/mastcam/front/extrinsics/depth_to_color",
+]
+RECORD_CAMERA = False    # set from --record-camera in main()
 
 
 def log(msg: str):
@@ -343,6 +350,7 @@ def run_one_trial(bag_dir: Path, bag_name: str, pose_csv: Path, goal_xy, pose_no
     bag_path = bag_dir / bag_name
     trial_id = f"{label}@{int(time.time())}"  # unique per attempt (see PoseWatcher._goal_result_cb)
     bag_proc = start_process(["ros2", "bag", "record", *BAG_TOPICS,
+                              *(CAMERA_TOPICS if RECORD_CAMERA else []),
                               *(["-e", MARKER_TOPIC_REGEX] if RECORD_MARKERS else []),
                               "-o", str(bag_path)])
     time.sleep(BAG_START_DELAY_S)
@@ -964,6 +972,10 @@ def main():
     parser.add_argument("--record-markers", default="false", type=parse_bool,
                         help="also record every OptiTrack marker of the rigid body in the trial bags "
                              "(calibration check, ~1000 msg/s). Default: false")
+    parser.add_argument("--record-camera", default="false", type=parse_bool,
+                        help="also record the front mast camera (colour + depth, compressed, with "
+                             "camera_info and the depth->colour extrinsics) in the trial bags. "
+                             "Default: false")
     parser.add_argument("--lawnmower-cusp-tail", default=-1.0, type=float,
                         help="lawnmower-drive zigzag / zigzag_heading: override GridBasedCustom "
                              "cusp_tail_length (m) for the run; < 0 (default): keep nav2_param2.yaml's "
@@ -1016,8 +1028,9 @@ def main():
     # plain argparse sees argv, or it chokes on --ros-args as unrecognized.
     import rclpy.utilities
     args = parser.parse_args(rclpy.utilities.remove_ros_args(sys.argv)[1:])
-    global RECORD_MARKERS
+    global RECORD_MARKERS, RECORD_CAMERA
     RECORD_MARKERS = args.record_markers
+    RECORD_CAMERA = args.record_camera
 
     bag_dir = args.bag_dir
     bag_dir.mkdir(parents=True, exist_ok=True)

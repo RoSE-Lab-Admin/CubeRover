@@ -114,6 +114,7 @@ deactivate
 | `lawnmower_momentum_zone` | `-1.0` | Zigzag drives: override `GridBasedCustom` `momentum_zone_length` (m) for the run; `< 0` (default) = keep the yaml value (0.4 m since 11/22, for all runs; was 0.5). |
 | `lawnmower_free_start_reversal` | `false` | Zigzag drives: stopping and reversing the MOVING rover at a replan's start does not count toward the 2-gear-change ban (fork param `free_start_reversal`; still pays `motion_reversal_penalty`). Experimental, off: offline it changed almost nothing on its own. |
 | `record_markers` | `false` | Also record every OptiTrack marker of the rigid body (`/FitRosey_passive/marker<N>/pose`, ~1000 msg/s) in the trial bags, to check or redo the rigid body -> `base_link` calibration (`scripts/rover_calibration/marker_calibration.py`, `config/rover_geometry.yaml`). |
+| `record_camera` | `false` | Also record the front mast camera in the trial bags: `/mastcam/front/color/image_raw/compressed`, `/mastcam/front/depth/image_rect_raw/compressedDepth`, both `camera_info` topics and `/mastcam/front/extrinsics/depth_to_color`. |
 | `spiral_centre_x`, `spiral_centre_y` | `0.0` | `waypoint_mode:=spiral` only: the spiral's centre. (-1.0, 0.2) leaves the most room in the current arena. |
 | `start_rviz` | `true` | Launches `rviz2` alongside everything else. Set to `false` to skip it. |
 
