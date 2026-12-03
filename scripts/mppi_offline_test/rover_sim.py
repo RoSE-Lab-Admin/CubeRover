@@ -50,6 +50,9 @@ class RoverSim(Node):
         self.declare_parameter('start', [0.0, 0.0, 0.0])
         self.declare_parameter('frame', 'FitRosey_passive')
         self.declare_parameter('rate_limiter', True)
+        # bench (12/02 bag 35): applied command the base controller still holds when the first
+        # /cmd_vel arrives (e.g. [-0.2, 0.53]: MPPI was reversing + turning left just before)
+        self.declare_parameter('residual', [0.0, 0.0])
         self.declare_parameter('limit_rate', 10.0)       # Hz, controller_manager update_rate
         self.declare_parameter('accel_vx', 0.5)          # m/s^2, linear.x.max_acceleration (Pi)
         self.declare_parameter('accel_wz', 0.211666666667)  # rad/s^2, angular.z.max_acceleration
@@ -95,6 +98,12 @@ class RoverSim(Node):
         self.create_timer(self.dt, self.step)
 
     def on_cmd(self, msg):
+        if self.cmd_time is None and not getattr(self, 'residual_done', False):
+            self.residual_done = True
+            r = self.get_parameter('residual').value
+            if any(abs(v) > 1e-9 for v in r):
+                self.applied = (float(r[0]), float(r[1]))
+                self.get_logger().info(f'residual applied command {self.applied} on the first /cmd_vel')
         self.cmd = (msg.twist.linear.x, msg.twist.angular.z)
         self.cmd_time = self.get_clock().now()
 

@@ -21,6 +21,7 @@ Cases file (YAML):
         resume_at: 25               # pre-create initial_bag + bag_01..24: only trial 25 runs
         n: 25                       # n_trajectories (default: resume_at, else 1)
         args: {lawnmower_cusp_tolerance: 30}
+        sim_params: {residual: [-0.2, 0.53]}   # extra rover_sim parameters
         timeout: 400                # s (default 120 + 150 per trial to run, + 150 for an initial bag)
         silence_timeout: 300        # s without an autonomous_trials log line = hung (default 300)
 
@@ -213,7 +214,8 @@ class Case:
                "PYTHONUNBUFFERED": "1", MARKER: str(os.getpid())}
         start = self.spec.get("start", [-1.5, -1.0, 0.5])
         sim = (f"python3 {ROVER_SIM} --ros-args -p 'start:={list(map(float, start))}' "
-               f"-p frame:=FitRosey_passive -p yaw_scale:={float(self.spec.get('yaw_scale', 1.0))}")
+               f"-p frame:=FitRosey_passive -p yaw_scale:={float(self.spec.get('yaw_scale', 1.0))}"
+               + "".join(f" -p '{k}:={v}'" for k, v in self.spec.get("sim_params", {}).items()))
         largs = " ".join(shlex.quote(f"{k}:={v}") for k, v in self.spec["args"].items())
         trials = (f"ros2 launch nav2_stack autonomous_trials.launch.py bag_dir:={bags} "
                   f"n_trajectories:={self.n} start_rviz:=false {largs}")
