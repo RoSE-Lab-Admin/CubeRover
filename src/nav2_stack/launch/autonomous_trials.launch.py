@@ -104,6 +104,7 @@ def launch_setup(context):
             '--lawnmower-cusp-start-tolerance', LaunchConfiguration('lawnmower_cusp_start_tolerance'),
             '--lawnmower-approach-length', LaunchConfiguration('lawnmower_approach_length'),
             '--lawnmower-clearance', LaunchConfiguration('lawnmower_clearance'),
+            '--early-goal-clearance', LaunchConfiguration('early_goal_clearance'),
             '--record-markers', LaunchConfiguration('record_markers'),
             '--record-camera', LaunchConfiguration('record_camera'),
             '--lawnmower-cusp-tail', LaunchConfiguration('lawnmower_cusp_tail'),
@@ -218,10 +219,15 @@ def generate_launch_description():
                               description='lawnmower_drive zigzag_heading: the last this many m '
                                           'of every plan stay within lawnmower_heading_tolerance; '
                                           '<= 0 = off'),
-        DeclareLaunchArgument('lawnmower_clearance', default_value='0.6',
+        DeclareLaunchArgument('lawnmower_clearance', default_value='0.75',
                               description='waypoint_mode lawnmower: lanes keep at least this far (m) '
-                                          'from walls and craters (lane ends may lie in the 0.75 m '
-                                          'inflation)'),
+                                          'from walls and craters (0.75 since 12/02, was 0.6; '
+                                          'changes the lane pattern -- resume a run with the value '
+                                          'it started with)'),
+        DeclareLaunchArgument('early_goal_clearance', default_value='1.25',
+                              description='train_from_scratch + waypoint_mode gp: the last bootstrap '
+                                          'trial and the next 3 only take GP goals at least this far '
+                                          '(m) from walls and craters (normally 1.0); <= 0 = off'),
         DeclareLaunchArgument('record_markers', default_value='false',
                               description='also record every OptiTrack marker of the rigid body in '
                                           'the trial bags (rigid body -> base_link calibration check)'),

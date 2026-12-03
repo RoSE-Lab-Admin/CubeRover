@@ -82,6 +82,7 @@ CAMERA_TOPICS = [
     "/mastcam/front/extrinsics/depth_to_color",
 ]
 RECORD_CAMERA = False    # set from --record-camera in main()
+EARLY_GOAL_TRIALS = 4    # --early-goal-clearance: the last bootstrap trial + the first 3 NN trials
 
 
 def log(msg: str):
@@ -114,6 +115,9 @@ class PoseWatcher(Node):
         self.create_subscription(PoseStamped, opti_topic, self._cb, 10)
         self.create_subscription(Bool, "/safety_stop", self._safety_stop_cb, 10)
         self.create_subscription(String, "/trial_goal_result", self._goal_result_cb, 10)
+        # path_follower's no-path recoveries (recovery.py), one CSV row each -> recovery.csv
+        self.recoveries = []
+        self.create_subscription(String, "/trial_recovery", self._recovery_cb, 10)
         self.set_params_client = self.create_client(
             SetParameters, "/controller_server/set_parameters")
         self.planner_params_client = self.create_client(
@@ -144,9 +148,17 @@ class PoseWatcher(Node):
             return
         self.goal_result = result
 
+    def _recovery_cb(self, msg: String):
+        row, _, trial_id = msg.data.rpartition(":")
+        if trial_id and trial_id != self.trial_id:
+            return
+        self.recoveries.append(row or msg.data)
+        log(f"path_follower drive-out recovery: {row or msg.data}")
+
     def reset_trial_state(self, trial_id=None):
         self.goal_result = None
         self.trial_id = trial_id
+        self.recoveries = []
 
 
 def wait_for_node_active(nav: BasicNavigator, node_name: str, timeout_sec: float = 5.0,
@@ -261,11 +273,21 @@ def wait_for_goal(node: PoseWatcher, goal_xy, label: str, route=None, trial_id=N
     def _made_progress() -> bool:
         return first_dist is not None and best_dist < first_dist - MIN_IMPROVEMENT_M
 
+    n_recoveries = 0
     while True:
         rclpy.spin_once(node, timeout_sec=0.5)
         if node.safety_stop:
             log(f"{label}: SAFETY STOP triggered by safety_watchdog -- aborting")
             return "safety_stop"
+        if node.goal_result == "recovery_failed":
+            log(f"{label}: path_follower found no path out and the drive-out recovery failed")
+            return "recovery_failed"
+        if len(node.recoveries) > n_recoveries:
+            # a recovery drive moves the rover on purpose (possibly away from the
+            # goal): the stall window and the progress baseline start over from where it ended
+            n_recoveries = len(node.recoveries)
+            last_improve_t = time.monotonic()
+            first_dist, best_dist = None, math.inf
         if node.goal_result == "succeeded":
             log(f"{label}: goal reached (path_follower reported TaskResult.SUCCEEDED)")
             return "reached"
@@ -360,13 +382,51 @@ def run_one_trial(bag_dir: Path, bag_name: str, pose_csv: Path, goal_xy, pose_no
         "include_nav2:=false", f"pose_csv:={pose_csv}", f"trial_id:={trial_id}", *follow_args,
     ])
 
+    outcome = None
     try:
         outcome = wait_for_goal(pose_node, goal_xy, label, route, trial_id, stop_on_distance,
                                 relax)
     finally:
         stop_process(wp_proc, "waypoint.launch.py")
         stop_process(bag_proc, "ros2 bag record")
+        record_recoveries(bag_dir, bag_name, pose_node.recoveries, outcome)
     return outcome
+
+
+def wait_for_resume(node: PoseWatcher, bag_dir: Path, trial: int):
+    """The rover is trapped (no path out, the drive-out recovery failed): the next
+    trial would start in the same spot, so wait for the operator. stdin is not a
+    terminal under ros2 launch, hence a flag file."""
+    flag = bag_dir / "RESUME"
+    flag.unlink(missing_ok=True)
+    log("=" * 78)
+    log(f"PAUSED after trial {trial}: the rover is trapped (no valid path out, recovery failed).")
+    log("  Drive it back into the open (joystick), then continue with:")
+    log(f"    touch {flag}")
+    log("=" * 78)
+    t_next = time.monotonic() + 60.0
+    while not flag.exists():
+        rclpy.spin_once(node, timeout_sec=0.5)
+        if time.monotonic() > t_next:
+            t_next += 60.0
+            log(f"still paused -- touch {flag} to continue")
+    flag.unlink(missing_ok=True)
+    log(f"resuming after trial {trial}")
+
+
+def record_recoveries(bag_dir: Path, bag_name: str, rows, outcome):
+    """Append path_follower's drive-out recoveries of this trial attempt to
+    bag_dir/recovery.csv (times are wall-clock s, bag times are the same clock).
+    A no_movement attempt's bag is discarded, its rows stay (outcome column)."""
+    if not rows:
+        return
+    path = bag_dir / "recovery.csv"
+    new = not path.exists()
+    with open(path, "a") as f:
+        if new:
+            f.write("bag,attempt_outcome,ok,t_start,t_end,x0,y0,x1,y1,message\n")
+        for row in rows:
+            f.write(f"{bag_name},{outcome},{row}\n")
 
 
 @contextlib.contextmanager
@@ -816,7 +876,8 @@ def pattern_follow_args(drive: str, leg, cusp_axis: bool = False):
     return ["follow_mode:=path"]
 
 
-def run_gp_explorer(gp_explorer_path: Path, bag_dir: Path, name: str) -> bool:
+def run_gp_explorer(gp_explorer_path: Path, bag_dir: Path, name: str,
+                    min_clearance: float = None) -> bool:
     # gp_explorer_gpu.py's own --map default is Path(__file__).resolve().parent.parent
     # / 'maps' / 'map.pgm' -- only correct when run from source. From the
     # installed location that resolves to .../site-packages/maps/map.pgm (wrong).
@@ -828,7 +889,8 @@ def run_gp_explorer(gp_explorer_path: Path, bag_dir: Path, name: str) -> bool:
             f"(name={name})")
         result = subprocess.run(
             [sys.executable, str(gp_explorer_path), "--bag-dir", str(bag_dir), "--name", name,
-             "--map", str(map_path)])
+             "--map", str(map_path),
+             *(["--min-clearance", f"{min_clearance:g}"] if min_clearance else [])])
         if result.returncode == 0:
             return True
         log(f"attempt {attempt} failed (exit code {result.returncode})")
@@ -964,11 +1026,17 @@ def main():
                         help="lawnmower-drive zigzag_heading: the last this many m of every plan "
                              "stay within --lawnmower-heading-tolerance (the goal checker stops "
                              "the rover ~0.5 m short of the lane end). Default: 0.5; <= 0: off")
-    parser.add_argument("--lawnmower-clearance", default=0.6, type=float,
+    parser.add_argument("--early-goal-clearance", default=1.25, type=float,
+                        help="train_from_scratch + waypoint_mode gp: the last bootstrap trial and "
+                             f"the next {EARLY_GOAL_TRIALS - 1} (trials 5-8 with the defaults) only "
+                             "take GP goals at least this far (m) from walls and craters "
+                             "(gp_explorer --min-clearance, normally 1.0). <= 0 = off. Default: 1.25")
+    parser.add_argument("--lawnmower-clearance", default=0.75, type=float,
                         help="waypoint-mode lawnmower: lanes keep at least this far (m) from walls and "
-                             "craters in the map. 0.6 (11/22) plans the lane ends into the 0.75 m "
-                             "inflation, so the lanes between the craters fit with the true crater "
-                             "rims. Default: 0.6")
+                             "craters in the map. 0.75 since 12/02 (11/24 map: lanes 6/5/5, closest "
+                             "lane end 0.80 m from an obstacle; 0.6: 6/6/6, 0.60 m -- the early NN "
+                             "models got trapped at the walls). Changes the whole lane pattern: "
+                             "resume a run with the value it started with. Default: 0.75")
     parser.add_argument("--record-markers", default="false", type=parse_bool,
                         help="also record every OptiTrack marker of the rigid body in the trial bags "
                              "(calibration check, ~1000 msg/s). Default: false")
@@ -1375,6 +1443,8 @@ def main():
                         f"row -- giving up, treating as a normal stall")
                     outcome = "stalled"
 
+            if outcome == "recovery_failed":
+                outcome = "stalled"   # trapped; trial 1's pre-explorer escape / recovery takes over
             record_outcome(bag_dir, "initial_bag", outcome, initial_xy)
             run_gp_uncertainty(gp_uncertainty_path, bag_dir, "initial_bag")
             if fs_cfg is not None:
@@ -1456,7 +1526,16 @@ def main():
                                         f"the next trials may run without the heading rule")
                             log(f"{traj_name}: arrival heading rule restored")
                 else:
-                    if not run_gp_explorer(gp_explorer_path, bag_dir, traj_name):
+                    # train_from_scratch: the last bootstrap trial and the first NN trials
+                    # (EARLY_GOAL_TRIALS in all) aim at goals further from walls and craters;
+                    # the first, still poor, models drove into the walls (11/30, 12/02)
+                    early_clr = None
+                    if (fs_cfg is not None and args.early_goal_clearance > 0
+                            and fs_cfg["n_bootstrap"] <= i < fs_cfg["n_bootstrap"] + EARLY_GOAL_TRIALS):
+                        early_clr = args.early_goal_clearance
+                        log(f"{traj_name}: early NN trial -- GP goals >= {early_clr:g} m from "
+                            f"walls and craters")
+                    if not run_gp_explorer(gp_explorer_path, bag_dir, traj_name, early_clr):
                         sys.exit(f"FATAL: gp_explorer_gpu.py failed {GP_EXPLORER_MAX_ATTEMPTS} "
                                  f"times for {traj_name} -- aborting entire run")
                     goal_xy = read_goal_xy(pose_csv)
@@ -1474,6 +1553,9 @@ def main():
                     f"treating as a normal stall")
                 outcome = "stalled"
 
+            trapped = outcome == "recovery_failed"
+            if trapped:
+                outcome = "stalled"   # for trial_outcomes.csv / dynamics_retrain: a failed trial
             record_outcome(bag_dir, bag_name, outcome, goal_xy)
             if relax_params:
                 path = bag_dir / "heading_relax.csv"
@@ -1508,6 +1590,8 @@ def main():
                 else:
                     maybe_train_from_scratch(pose_node, fs_cfg, bag_dir, bag_dir / bag_name,
                                               f"trial{i:02d}")
+            if trapped and i < args.n_trajectories:
+                wait_for_resume(pose_node, bag_dir, i)
 
         # the last trial's iteration: wait for it so the run ends with its checkpoint saved
         finish_background_from_scratch(pose_node, fs_cfg, pending)

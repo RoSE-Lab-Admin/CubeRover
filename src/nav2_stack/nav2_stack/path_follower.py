@@ -22,9 +22,11 @@ from scipy.spatial.transform import Rotation as R
 import time, signal
 
 from nav2_stack.escape import Escaper, default_planner_id
+from nav2_stack.recovery import Recovery
 
 STUCK_DWELL_S = 2.0          # stuck this long while navigating -> escape
 MAX_ESCAPES_PER_WAYPOINT = 2
+MAX_RECOVERIES_PER_WAYPOINT = 2   # drive-out recoveries when no path exists (recovery.py)
 MAX_STALL_RESENDS = 3        # barely-moving re-sends per waypoint (then autonomous_trials' stall check decides)
 
 class PathFollower(Node):
@@ -145,6 +147,15 @@ class PathFollower(Node):
                         else None)
         self.stuck_since = None
         self.escapes_this_wp = 0
+        # no-path recovery (recovery.py): after a FAILED goal the escape did not
+        # apply to, confirm GridBasedCustom cannot plan from here, then drive out
+        # open loop on a full-lock arc (the escape's motions) until clear and plannable
+        self.recovery = (Recovery(self.nav, self.escaper, default_planner_id())
+                         if self.escaper is not None else None)
+        self.recoveries_this_wp = 0
+        self.last_goal_pose = None
+        # one row per recovery for autonomous_trials (recovery.csv)
+        self.recovery_pub = self.create_publisher(String, '/trial_recovery', 10)
 
         self.waypoints = []
         self.point_path = []
@@ -442,6 +453,39 @@ class PathFollower(Node):
         self._issue_goal()
         return True
 
+    def _try_recovery(self):
+        """A goal FAILED and the escape did not apply: if GridBasedCustom really
+        cannot plan from here (recovery.py), drive out open loop (full-lock arc)
+        and re-send the waypoint. Returns 'resent', 'failed' (trapped, the
+        recovery drive did not get out) or None (not applicable: plannable after
+        all, no recovery left for this waypoint, or no recovery helper)."""
+        if (self.recovery is None or self.last_goal_pose is None
+                or self.recoveries_this_wp >= MAX_RECOVERIES_PER_WAYPOINT):
+            return None
+        if not self.recovery.confirm_no_path(self.last_goal_pose):
+            self.get_logger().info("goal failed but GridBasedCustom can plan from here -- no recovery")
+            return None
+        self.recoveries_this_wp += 1
+        pose = self._current_pose()
+        self.get_logger().warn(
+            f"no valid path from {'(%.2f, %.2f)' % pose[:2] if pose else 'here'} -- drive-out "
+            f"recovery {self.recoveries_this_wp}/{MAX_RECOVERIES_PER_WAYPOINT} toward waypoint "
+            f"{self.current_wp_idx + 1}")
+        t0 = time.time()
+        ok, msg = self.recovery.run(self.last_goal_pose)
+        self.stop_nav()
+        end = self._current_pose()
+        row = (f"{int(ok)},{t0:.2f},{time.time():.2f},"
+               f"{pose[0] if pose else float('nan'):.3f},{pose[1] if pose else float('nan'):.3f},"
+               f"{end[0] if end else float('nan'):.3f},{end[1] if end else float('nan'):.3f},"
+               f"\"{msg.replace(chr(34), '')}\"")
+        self.recovery_pub.publish(String(data=f"{row}:{self.trial_id}" if self.trial_id else row))
+        if not ok:
+            return 'failed'
+        self.stuck_since = None
+        self._issue_goal()
+        return 'resent'
+
     def _issue_goal(self):
         wp = copy.deepcopy(self.point_path[self.current_wp_idx])
         heading = self.goal_yaw if np.isfinite(self.goal_yaw) else self._arc_heading()
@@ -452,6 +496,7 @@ class PathFollower(Node):
             wp.pose.orientation.z = float(q_new[2])
             wp.pose.orientation.w = float(q_new[3])
         self.last_issued_heading = heading
+        self.last_goal_pose = wp
         self.last_goal_time = self.get_clock().now()
         self.get_logger().info(
             f"issuing goal {self.current_wp_idx + 1}/{len(self.point_path)}: "
@@ -567,6 +612,18 @@ class PathFollower(Node):
             return  # same waypoint re-sent after the escape
 
         if result == TaskResult.FAILED:
+            rec = self._try_recovery()
+            if rec == 'resent':
+                return  # same waypoint re-sent after the recovery drive
+            if rec == 'failed':
+                # trapped and the recovery could not get out: autonomous_trials pauses the run
+                self.started = False
+                self.finished = True
+                self.stop_nav()
+                self._publish_result("recovery_failed")
+                return
+
+        if result == TaskResult.FAILED:
             # NOTE: previously fell through and was silently treated the same
             # as success (current_wp_idx still advanced) -- now at least logged
             # so a failed goToPose is visible instead of indistinguishable from
@@ -582,6 +639,7 @@ class PathFollower(Node):
         # advance to next waypoint
         self.current_wp_idx += 1
         self.escapes_this_wp = 0
+        self.recoveries_this_wp = 0
         self.stall_resends = 0
         self.stuck_since = None
         if self.current_wp_idx >= len(self.point_path):
