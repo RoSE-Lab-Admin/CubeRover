@@ -1,0 +1,8 @@
+{
+ "psi_rad": 0.019198621771937624,
+ "psi_deg": 1.1,
+ "r_m": [0.09487356, 0.02118666],
+ "folders": ["arc_tests_1009", "arc_tests_1009b", "model_eval_1013", "model_eval_1016",
+             "rosbags_10_14_26_kinematics_baseline", "rosbags_10_16_26_nn_hist4_symmetry"],
+ "note": "rigid-body yaw - rover yaw; rover centre in the rigid-body frame (12/04, calib_v1.py pooled)"
+}
