@@ -92,6 +92,11 @@ def launch_setup(context):
             '--terrain-nn', LaunchConfiguration('terrain_nn'),
             '--terrain-gp', LaunchConfiguration('terrain_gp'),
             '--waypoint-mode', LaunchConfiguration('waypoint_mode'),
+            '--dyn-select', LaunchConfiguration('dyn_select'),
+            '--dyn-ratio', LaunchConfiguration('dyn_ratio'),
+            '--dyn-block-size', LaunchConfiguration('dyn_block_size'),
+            '--dyn-hold-s', LaunchConfiguration('dyn_hold_s'),
+            '--dyn-min-radius', LaunchConfiguration('dyn_min_radius'),
             '--spiral-drive', LaunchConfiguration('spiral_drive'),
             '--spiral-radius', LaunchConfiguration('spiral_radius'),
             '--spiral-centre-x', LaunchConfiguration('spiral_centre_x'),
@@ -186,7 +191,24 @@ def generate_launch_description():
         DeclareLaunchArgument('waypoint_mode', default_value='gp',
                               description='gp = information-based goals from gp_explorer_gpu.py; '
                                           'spiral = legs of a spiral, one bag per leg; lawnmower = '
-                                          'lanes joined by S-curves, one bag per lane (path mode)'),
+                                          'lanes joined by S-curves, one bag per lane (path mode); '
+                                          'gp_dyn = a gp trial, then dyn_ratio dynamics-exploration '
+                                          'trajectories (one held [vx, wz] each) in bag dyn_NN; '
+                                          'dyn = dynamics-exploration trajectories only, '
+                                          'dyn_block_size per trial'),
+        DeclareLaunchArgument('dyn_select', default_value='cosine',
+                              description='waypoint_mode gp_dyn / dyn: cosine (least similar to the '
+                                          'NN inputs so far), distance (farthest from them) or random'),
+        DeclareLaunchArgument('dyn_ratio', default_value='2',
+                              description='waypoint_mode gp_dyn: dynamics trajectories per gp trial'),
+        DeclareLaunchArgument('dyn_block_size', default_value='6',
+                              description='waypoint_mode dyn: dynamics trajectories per trial / bag'),
+        DeclareLaunchArgument('dyn_min_radius', default_value='0.3',
+                              description='waypoint_mode gp_dyn / dyn: tightest commanded turn '
+                                          '|vx|/|wz| (m, kinematics radius; real ~4x wider); no '
+                                          'turns on the spot'),
+        DeclareLaunchArgument('dyn_hold_s', default_value='5.0',
+                              description='waypoint_mode gp_dyn / dyn: seconds each command is held'),
         DeclareLaunchArgument('spiral_drive', default_value='path',
                               description='waypoint_mode spiral: path (the leg straight to the '
                                           'controller via FollowPath; default) or waypoints '

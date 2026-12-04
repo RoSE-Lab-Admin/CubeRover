@@ -1,0 +1,13 @@
+# 12/04: dynamics-exploration trajectories (waypoint_mode gp_dyn / dyn, nav2_stack/dynamics_explorer.py)
+defaults:
+  yaw_scale: 0.7
+  args: {}
+cases:
+  - {name: gp_dyn_cos, n: 2, args: {waypoint_mode: gp_dyn, dyn_select: cosine}}
+  - {name: dyn_cos, n: 2, args: {waypoint_mode: dyn, dyn_select: cosine, dyn_block_size: 2}}
+  # (train_from_scratch / the NN check cannot run here: the bench controller is kinematics-only
+  # and does not declare FollowPath.nn_model_path -- the NN check was tested offline)
+  - {name: gp_dyn_rand, n: 2, args: {waypoint_mode: gp_dyn, dyn_select: random}}
+  # starts 0.27 m from the north wall's lethal cells: nothing feasible -> repositions first
+  - {name: dyn_repo, start: [0.0, 2.5, 0.0], resume_at: 1, n: 1,
+     args: {waypoint_mode: dyn, dyn_select: distance, dyn_block_size: 2}}

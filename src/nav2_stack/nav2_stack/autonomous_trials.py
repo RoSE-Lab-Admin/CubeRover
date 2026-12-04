@@ -109,6 +109,7 @@ class PoseWatcher(Node):
         super().__init__("autonomous_trials_pose_watcher")
         self.xy = None
         self.yaw = None
+        self.pose_stamp = 0.0    # time.monotonic() of the latest pose (dynamics_explorer)
         self.safety_stop = False
         self.goal_result = None  # None | "succeeded" | "failed"
         self.trial_id = None     # results tagged with another trial's id are ignored
@@ -131,6 +132,7 @@ class PoseWatcher(Node):
         self.xy = (msg.pose.position.x, msg.pose.position.y)
         q = msg.pose.orientation
         self.yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        self.pose_stamp = time.monotonic()
 
     def pose(self):
         return None if self.xy is None or self.yaw is None else (self.xy[0], self.xy[1], self.yaw)
@@ -350,18 +352,29 @@ def read_goal_xy(pose_csv: Path):
 
 
 def next_trial_start_index(bag_dir: Path) -> int:
-    """Scans bag_dir for existing bag_NN directories (from a previous,
+    """Scans bag_dir for existing bag_NN (and dyn_NN, waypoint_mode dyn) directories (from a previous,
     interrupted run) and returns the next unused trial index, so re-running
     against the same bag_dir resumes/continues numbering instead of
     restarting at bag_01 and overwriting what's already there. initial_bag
     doesn't count (it's bootstrap-only, not numbered). Returns 1 if none
     exist."""
     existing = []
-    for p in bag_dir.glob("bag_*"):
-        m = re.fullmatch(r"bag_(\d+)", p.name)
+    for p in [*bag_dir.glob("bag_*"), *bag_dir.glob("dyn_*")]:
+        m = re.fullmatch(r"(?:bag|dyn)_(\d+)", p.name)
         if m:
             existing.append(int(m.group(1)))
     return max(existing, default=0) + 1
+
+
+def start_bag(bag_path: Path) -> subprocess.Popen:
+    """ros2 bag record of the trial topics into bag_path; returns once it has had
+    BAG_START_DELAY_S to start."""
+    proc = start_process(["ros2", "bag", "record", *BAG_TOPICS,
+                          *(CAMERA_TOPICS if RECORD_CAMERA else []),
+                          *(["-e", MARKER_TOPIC_REGEX] if RECORD_MARKERS else []),
+                          "-o", str(bag_path)])
+    time.sleep(BAG_START_DELAY_S)
+    return proc
 
 
 def run_one_trial(bag_dir: Path, bag_name: str, pose_csv: Path, goal_xy, pose_node, label: str,
@@ -371,11 +384,7 @@ def run_one_trial(bag_dir: Path, bag_name: str, pose_csv: Path, goal_xy, pose_no
     route, relax: see wait_for_goal."""
     bag_path = bag_dir / bag_name
     trial_id = f"{label}@{int(time.time())}"  # unique per attempt (see PoseWatcher._goal_result_cb)
-    bag_proc = start_process(["ros2", "bag", "record", *BAG_TOPICS,
-                              *(CAMERA_TOPICS if RECORD_CAMERA else []),
-                              *(["-e", MARKER_TOPIC_REGEX] if RECORD_MARKERS else []),
-                              "-o", str(bag_path)])
-    time.sleep(BAG_START_DELAY_S)
+    bag_proc = start_bag(bag_path)
 
     wp_proc = start_process([
         "ros2", "launch", "nav2_stack", "waypoint.launch.py",
@@ -917,6 +926,71 @@ def run_gp_uncertainty(script: Path, bag_dir: Path, bag_name: str):
         log(f"WARNING: gp_uncertainty.py failed for {bag_name}: {e}")
 
 
+DYN_REPOSITION_ATTEMPTS = 3   # waypoint_mode dyn: drives to an open spot before giving up a block
+
+
+def run_dyn_block(explorer, pose_node, bag_dir: Path, bag_name: str, n: int) -> int:
+    """waypoint_mode gp_dyn / dyn: up to n dynamics-exploration trajectories (dynamics_explorer.py)
+    recorded into one bag bag_dir/bag_name, each logged to dynamics_exploration.csv. Stops early
+    when no candidate is feasible. Returns how many were driven; with none the bag is deleted.
+    A safety_stop ends the run, as in a trial."""
+    from nav2_stack.dynamics_explorer import append_csv
+    bag_path = bag_dir / bag_name
+    pose_node.safety_stop = False
+    explorer.recording = bag_path
+    proc = start_bag(bag_path)
+    driven = 0
+    try:
+        for k in range(1, n + 1):
+            row = explorer.run_one()
+            append_csv(bag_dir, bag_name, k, row)
+            if row.get("outcome") in ("none_feasible", "no_pose"):
+                log(f"{bag_name}: dynamics trajectory {k}/{n}: {row['outcome']} "
+                    f"({row.get('n_feasible', 0)} feasible) -- ending the block")
+                break
+            driven += 1
+            if row["outcome"] == "safety_stop":
+                break
+    finally:
+        stop_process(proc, "ros2 bag record")
+        explorer.recording = None
+    if pose_node.safety_stop:
+        sys.exit(f"FATAL: safety_stop during dynamics exploration ({bag_name}) -- aborting the run")
+    if driven == 0:
+        log(f"{bag_name}: no dynamics trajectory driven -- discarding the bag")
+        shutil.rmtree(bag_path, ignore_errors=True)
+    return driven
+
+
+def reposition_for_dyn(explorer, pose_node, bag_dir: Path, i: int) -> bool:
+    """waypoint_mode dyn: if no dynamics trajectory is feasible where the rover is, drive it
+    (Nav2, current dynamics model) to a random open spot. Its bags go to <bag_dir>_reposition,
+    so dynamics_retrain / gp_explorer never see them. Returns True once a candidate is feasible."""
+    for attempt in range(DYN_REPOSITION_ATTEMPTS + 1):
+        pose = pose_node.pose()
+        if pose is not None and explorer.feasible(pose)[0]:
+            return True
+        if attempt == DYN_REPOSITION_ATTEMPTS:
+            break
+        goal = explorer.open_spot()
+        if goal is None:
+            log("dynamics exploration: no open spot in the costmap to reposition to")
+            return False
+        repo_dir = bag_dir.parent / f"{bag_dir.name}_reposition"
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        name = f"repo_{i:02d}_{attempt + 1}"
+        goal_csv = repo_dir / f"{name}_goal.csv"
+        goal_csv.write_text(f"x,y,z\n{goal[0]:.4f},{goal[1]:.4f},0.0\n")
+        log(f"dynamics exploration: nothing feasible here -- repositioning to ({goal[0]:.2f}, "
+            f"{goal[1]:.2f}) (attempt {attempt + 1}/{DYN_REPOSITION_ATTEMPTS}, bag in {repo_dir})")
+        outcome = run_one_trial(repo_dir, name, goal_csv, goal, pose_node, name)
+        if outcome == "safety_stop":
+            sys.exit("FATAL: safety_watchdog triggered an emergency stop while repositioning")
+        if outcome == "recovery_failed":
+            wait_for_resume(pose_node, bag_dir, i)
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bag-dir", required=True, type=Path,
@@ -977,13 +1051,35 @@ def main():
                              "(climb along the direction of travel, side slope) to linear and "
                              "angular slip ratios, refit every trial. Takes over from --terrain-nn "
                              "if both are set. Default: false")
-    parser.add_argument("--waypoint-mode", default="gp", choices=["gp", "spiral", "lawnmower"],
+    parser.add_argument("--waypoint-mode", default="gp",
+                        choices=["gp", "spiral", "lawnmower", "gp_dyn", "dyn"],
                         help="How each trial's goal is chosen: gp = gp_explorer_gpu.py's "
                              "information-based goal (default); spiral = the next leg of a spiral "
                              "around --spiral-centre (see nav2_stack/spiral.py): one bag per leg, "
                              "from the inner circle to the outside or back in; lawnmower = lanes "
                              "along x joined by S-curves (see nav2_stack/lawnmower.py), one bag per "
-                             "lane, up and back down, driven in path mode")
+                             "lane, up and back down, driven in path mode; gp_dyn = a gp trial, "
+                             "then --dyn-ratio dynamics-exploration trajectories (one held [vx, wz] "
+                             "command each, nav2_stack/dynamics_explorer.py) in their own bag "
+                             "dyn_NN; dyn = dynamics-exploration trajectories only, "
+                             "--dyn-block-size per bag dyn_NN (one trial)")
+    parser.add_argument("--dyn-select", default="cosine", choices=["cosine", "distance", "random"],
+                        help="waypoint-mode gp_dyn / dyn: how the command is chosen among the "
+                             "feasible ones: cosine = least similar (cosine) to the NN inputs "
+                             "recorded so far; distance = farthest (Euclidean) from them; random. "
+                             "Default: cosine")
+    parser.add_argument("--dyn-ratio", default=2, type=int,
+                        help="waypoint-mode gp_dyn: dynamics trajectories after every gp trial. "
+                             "Default: 2")
+    parser.add_argument("--dyn-block-size", default=6, type=int,
+                        help="waypoint-mode dyn: dynamics trajectories per bag / trial (~ one gp "
+                             "trial's driving). Default: 6")
+    parser.add_argument("--dyn-min-radius", default=0.3, type=float,
+                        help="waypoint-mode gp_dyn / dyn: tightest commanded turn |vx| / |wz| (m) a "
+                             "dynamics trajectory may use (the kinematics radius; the real rover "
+                             "turns ~4x wider); turns on the spot are never used. Default: 0.3")
+    parser.add_argument("--dyn-hold-s", default=5.0, type=float,
+                        help="waypoint-mode gp_dyn / dyn: seconds each command is held. Default: 5")
     parser.add_argument("--spiral-drive", default="path", choices=["path", "waypoints"],
                         help="waypoint-mode spiral: path = drive to the leg's start, then the leg "
                              "itself straight to the controller (FollowPath, no global planner; "
@@ -1268,6 +1364,23 @@ def main():
     # pose_node, which is never added to a persistent executor
     from nav2_stack.escape import Escaper, default_planner_id
     escaper = Escaper(pose_node, pose_node.pose, default_planner_id())
+    explorer = None
+    if args.waypoint_mode in ("gp_dyn", "dyn"):
+        from nav2_stack.dynamics_explorer import DynamicsExplorer, MIN_CLEARANCE, ABORT_CLEARANCE
+        explorer = DynamicsExplorer(pose_node, escaper, bag_dir, parsed["fmean"], parsed["fstd"],
+                                    select=args.dyn_select, hold_s=args.dyn_hold_s,
+                                    history=parsed["nn_history_steps"],
+                                    min_radius=args.dyn_min_radius, log=log)
+        log(f"waypoint mode {args.waypoint_mode}: dynamics-exploration trajectories "
+            f"({args.dyn_select}, {len(explorer.cands)} candidate commands held "
+            f"{args.dyn_hold_s:g} s, none on the spot or tighter than {args.dyn_min_radius:g} m "
+            f"commanded; feasible if kinematics, wide-turn kinematics and the current NN "
+            f"all keep >= {MIN_CLEARANCE} m from obstacles; cancelled below {ABORT_CLEARANCE} m) -- "
+            + (f"{args.dyn_ratio} after every gp trial" if args.waypoint_mode == "gp_dyn"
+               else f"{args.dyn_block_size} per trial, no gp trials"))
+        if fs_cfg is None:
+            log("WARNING: dynamics exploration without train_from_scratch: no NN check, "
+                "kinematics checks only")
     wait_for_nav2_active()
     # PathAlignCritic keeps MPPI on the line of a path that is not replanned (spiral /
     # lawnmower in path mode, at --path-drive-align-weight 30; nav2_param2.yaml: on at 14).
@@ -1475,7 +1588,8 @@ def main():
         for i in range(start_i, args.n_trajectories + 1):
             n_run += 1
             traj_name = f"traj_{i:02d}"
-            bag_name = f"bag_{i:02d}"
+            # waypoint_mode dyn: the trial is a block of dynamics trajectories, bag dyn_NN
+            bag_name = f"{'dyn' if args.waypoint_mode == 'dyn' else 'bag'}_{i:02d}"
             log(f"=== trial {i}/{args.n_trajectories} ({traj_name}) ===")
             set_path_align(i, bag_name)
 
@@ -1487,7 +1601,19 @@ def main():
                 ok, msg = escaper.run((0.0, 0.0))
                 if msg != "not stuck":
                     log(f"pre-explorer escape: {'freed' if ok else 'not freed'} ({msg})")
-                if pattern is not None:
+                if args.waypoint_mode == "dyn":
+                    if fs_cfg is not None:
+                        explorer.set_model(fs_cfg["current_weights_path"])
+                    if reposition_for_dyn(explorer, pose_node, bag_dir, i):
+                        p0 = pose_node.pose()
+                        goal_xy = (p0[0], p0[1]) if p0 is not None else (math.nan, math.nan)
+                        n_dyn = run_dyn_block(explorer, pose_node, bag_dir, bag_name,
+                                              args.dyn_block_size)
+                        outcome = "reached" if n_dyn else "no_movement"
+                    else:
+                        log(f"{traj_name}: no feasible dynamics trajectory, even after repositioning")
+                        goal_xy, outcome = (math.nan, math.nan), "no_movement"
+                elif pattern is not None:
                     leg = pattern["legs"][(i - 1) % len(pattern["legs"])]
                     trial_csv = write_pattern_trial(bag_dir, traj_name, leg, pattern["drive"],
                                                     pattern["name"])
@@ -1552,6 +1678,9 @@ def main():
                     f"{NO_MOVEMENT_MAX_ATTEMPTS} times in a row -- giving up on this trial, "
                     f"treating as a normal stall")
                 outcome = "stalled"
+            if args.waypoint_mode == "dyn" and not bag_path.exists():
+                log(f"trial {i}/{args.n_trajectories}: no dynamics trajectory driven -- skipped")
+                continue
 
             trapped = outcome == "recovery_failed"
             if trapped:
@@ -1581,6 +1710,18 @@ def main():
             else:
                 log(f"trial {i}/{args.n_trajectories} ({traj_name}): FAILED to reach "
                     f"waypoint (stalled) -- planning a new trajectory")
+            # gp_dyn: the dynamics trajectories after the gp trial, in their own bag; the
+            # retraining below then has both (a trapped rover skips them)
+            if args.waypoint_mode == "gp_dyn" and not trapped and args.dyn_ratio > 0:
+                if fs_cfg is not None:
+                    explorer.set_model(fs_cfg["current_weights_path"])
+                dyn_name = f"dyn_{i:02d}"
+                p0 = pose_node.pose()
+                if run_dyn_block(explorer, pose_node, bag_dir, dyn_name, args.dyn_ratio):
+                    record_outcome(bag_dir, dyn_name, "reached",
+                                   (p0[0], p0[1]) if p0 is not None else (math.nan, math.nan))
+                    if fs_cfg is not None:
+                        record_deployed_model(bag_dir, dyn_name, fs_cfg)
             maybe_retrain(pose_node, retrain_cfg, bag_dir, bag_dir / bag_name)
             if fs_cfg is not None and i >= fs_cfg["n_bootstrap"]:
                 if fs_cfg["async"] and i > fs_cfg["async_serial_trials"]:
