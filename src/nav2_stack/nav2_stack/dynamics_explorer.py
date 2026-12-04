@@ -192,6 +192,14 @@ class DynamicsExplorer:
     def rollout_clearance(self, pose):
         """(C, n_rollouts) minimum footprint clearance of every candidate per rollout
         [kinematics, wide turn, NN (if any)]."""
+        out = []
+        for x, y, th in self.rollouts(pose):
+            out.append(self._clearance_many(x.ravel(), y.ravel(), th.ravel()).reshape(x.shape).min(1))
+        return np.stack(out, 1)
+
+    def rollouts(self, pose):
+        """Predicted paths of every candidate from pose: a list over [kinematics, wide turn,
+        NN (if any)] of (x, y, th) arrays (C, n + 1), one pose per DT from the start."""
         n = max(len(p) for p in self.profiles)
         P = np.zeros((len(self.cands), n, 2), np.float32)
         for k, p in enumerate(self.profiles):
@@ -206,11 +214,8 @@ class DynamicsExplorer:
             with torch.no_grad():
                 corr = self.nn(torch.from_numpy(X.reshape(-1, X.shape[-1]))).numpy().reshape(len(self.cands), n, 2)
             rollouts.append((P[..., 0] * DT + corr[..., 0], P[..., 1] * DT + corr[..., 1]))
-        out = []
-        for fwd, dth in rollouts:
-            x, y, th = self._integrate(pose, fwd.astype(np.float64), dth.astype(np.float64))
-            out.append(self._clearance_many(x.ravel(), y.ravel(), th.ravel()).reshape(x.shape).min(1))
-        return np.stack(out, 1)
+        return [self._integrate(pose, fwd.astype(np.float64), dth.astype(np.float64))
+                for fwd, dth in rollouts]
 
     # ── selection ────────────────────────────────────────────────────────────
     def _scores(self, idx, data):
