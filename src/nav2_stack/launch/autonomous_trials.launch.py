@@ -97,6 +97,7 @@ def launch_setup(context):
             '--dyn-block-size', LaunchConfiguration('dyn_block_size'),
             '--dyn-hold-s', LaunchConfiguration('dyn_hold_s'),
             '--dyn-min-radius', LaunchConfiguration('dyn_min_radius'),
+            '--bag-check', LaunchConfiguration('bag_check'),
             '--spiral-drive', LaunchConfiguration('spiral_drive'),
             '--spiral-radius', LaunchConfiguration('spiral_radius'),
             '--spiral-centre-x', LaunchConfiguration('spiral_centre_x'),
@@ -203,6 +204,10 @@ def generate_launch_description():
                               description='waypoint_mode gp_dyn: dynamics trajectories per gp trial'),
         DeclareLaunchArgument('dyn_block_size', default_value='6',
                               description='waypoint_mode dyn: dynamics trajectories per trial / bag'),
+        DeclareLaunchArgument('bag_check', default_value='true',
+                              description='OptiTrack sanity check of the live pose before each '
+                                          'trial and of every finished bag; pauses for the operator '
+                                          '(ros2 run nav2_stack bag_check_prompt BAG_DIR) if faulty'),
         DeclareLaunchArgument('dyn_min_radius', default_value='0.3',
                               description='waypoint_mode gp_dyn / dyn: tightest commanded turn '
                                           '|vx|/|wz| (m, kinematics radius; real ~4x wider); no '

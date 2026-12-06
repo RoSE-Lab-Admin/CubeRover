@@ -102,6 +102,7 @@ deactivate
 | `dyn_select` | `cosine` | `gp_dyn` / `dyn`: how the command is chosen among the feasible ones. `cosine`: lowest mean (over its 5-step NN input windows, normalized as the NN sees them) of the highest cosine similarity to any window recorded in `bag_dir` so far -- ranks by *direction* in input space, not magnitude. In runs that train a terrain model every window also carries pitch and roll (/ 0.1 rad, as the terrain model scales them): measured in the bags, along the terrain model's predicted path for a candidate (the measured attitude at the start before there is a terrain model), so a command counts as new if it has not been driven on such a slope yet. `distance`: largest mean Euclidean distance to the nearest recorded window. `random`: uniform (the control). |
 | `dyn_ratio` | `2` | `gp_dyn`: dynamics trajectories after every gp trial. |
 | `dyn_block_size` | `6` | `dyn`: dynamics trajectories per trial / bag (~ one gp trial's driving). |
+| `bag_check` | `true` | OptiTrack sanity check of the live pose before each trial and of every finished bag; pauses for `ros2 run nav2_stack bag_check_prompt <bag_dir>` when something looks faulty (see below). |
 | `dyn_min_radius` | `0.3` | `gp_dyn` / `dyn`: tightest commanded turn \|vx\|/\|wz\| (m) -- the kinematics radius; the real rover turns ~4x wider (yaw rate ~0.25x the command at 0.2 m/s, less when slower), so 0.3 m ≈ 1.2 m driven at 0.2 m/s. 0.32 m = MPPI's full lock at full speed. |
 | `dyn_hold_s` | `5.0` | `gp_dyn` / `dyn`: seconds each command is held (full lock needs ~3 s through the rate limiter). |
 | `spiral_drive` | `path` | `waypoint_mode:=spiral` only. `path`: drive to the leg's start, then the leg itself goes straight to the controller (`FollowPath`, no global planner, no replanning), in whichever gear the rover faces: if it faces more than 90° away from the spiral's direction there, the whole leg is driven in reverse (one gear per leg, no turning around). Needs `PathAlignCritic` on, see below. `waypoints`: waypoints every 1 m along the leg, and the goal is kept ~1.5 m ahead of the rover's progress along it, so it is planned by the global planner but the rover never stops in between. |
@@ -262,6 +263,20 @@ Other behavior:
   an obstacle (+4 cm allowed when choosing, stop at +6 cm), not by how many footprint points touch it (12/02 bag 35: along a
   straight wall every motion stopped within 1-12 cm). Each one is a row in `bag_dir/recovery.csv`. If it fails the run PAUSES (the next trial would start in the same
   trap): drive the rover into the open, then `touch bag_dir/RESUME`.
+- **OptiTrack check** (`bag_check:=true`, default; `nav2_stack/bag_check.py`): before each trial the live pose
+  must be recent (< 2 s) and roughly level (|pitch|, |roll| <= 25 deg), and every finished bag (`initial_bag`,
+  `bag_NN`, `dyn_NN`; not the `_reposition` ones) is checked before anything uses it: more than 1 % of the poses
+  beyond 25 deg (12/06: the rigid body was picked up flipped, pitch ~-55 / roll ~180 deg, and spoiled every
+  model of the run), no `/FitRosey_passive/pose` / fewer than 30 poses / < 60 Hz, more than 3 jumps > 5 cm
+  between consecutive poses, or no OptiTrack (gaps > 0.25 s, frozen pose) for more than 10 % of the driving
+  time. If anything looks faulty the run PAUSES (rover idle) until you answer in a second terminal (ROS
+  sourced): `ros2 run nav2_stack bag_check_prompt <bag_dir>` (shows why; ENTER = continue, q = stop the
+  run) -- keep it open the whole run, it waits for the next pause. Continue accepts only that bag / pose; the
+  next faulty one pauses again. Stop ends the run and leaves the bag where it is: remove it before resuming
+  in that folder. Every check is a row in `bag_dir/bag_checks.csv` (ok / approved / rejected). Without the
+  helper: `echo continue > <bag_dir>/BAG_CHECK_DECISION` (or `echo stop > ...`). Offline:
+  `python3 -m nav2_stack.bag_check FOLDER ...` (12/06: 1 of 1851 bags since 11/18 flagged, the aborted
+  11/23 lawnmower_nn bag_19 with 9 poses).
 - If a trial's rover makes no progress toward its goal for 60 s, that trial is stopped and
   recorded as stalled (bag kept, possibly short) rather than hanging the whole run. With
   `waypoint_mode:=spiral`, progress is the distance still to go *along the leg*, not the

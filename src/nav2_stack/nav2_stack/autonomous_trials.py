@@ -426,6 +426,72 @@ def wait_for_resume(node: PoseWatcher, bag_dir: Path, trial: int):
     log(f"resuming after trial {trial}")
 
 
+def ask_operator(node: PoseWatcher, bag_dir: Path, what: str, problems, stats=None):
+    """Something looks faulty (a finished bag's OptiTrack data, or the live pose before a trial):
+    pause until the operator answers via bag_check_prompt (see bag_check.py). 'continue' accepts
+    this one only; 'stop' ends the run (the bag stays where it is, marked in bag_checks.csv)."""
+    from nav2_stack import bag_check as bc
+    bc.write_pending(bag_dir, what, list(problems))
+    log("=" * 78)
+    log(f"PAUSED: {what} looks faulty:")
+    for p in problems:
+        log(f"  - {p}")
+    log("  Decide in a second terminal (ROS sourced):")
+    log(f"    ros2 run nav2_stack bag_check_prompt {bag_dir}")
+    log(f"  (or: echo continue > {bag_dir / bc.DECISION_FILE}   /   echo stop > ...)")
+    log("=" * 78)
+    t_next = time.monotonic() + 60.0
+    decision = None
+    while decision is None:
+        rclpy.spin_once(node, timeout_sec=0.5)
+        decision = bc.read_decision(bag_dir)
+        if decision is None and time.monotonic() > t_next:
+            t_next += 60.0
+            log(f"still paused on {what} -- ros2 run nav2_stack bag_check_prompt {bag_dir}")
+    bc.clear_pending(bag_dir)
+    bc.append_check(bag_dir, what, "approved" if decision == "continue" else "rejected",
+                    list(problems), stats or {})
+    if decision == "stop":
+        sys.exit(f"stopped by the operator: {what} looked faulty ({'; '.join(problems)}). It is "
+                 f"left in {bag_dir} (marked rejected in {bc.CHECKS_CSV}) -- remove it before "
+                 f"resuming in this folder, or it is trained on")
+    log(f"operator accepted {what} -- continuing")
+
+
+def check_finished_bag(node: PoseWatcher, bag_dir: Path, bag_name: str, enabled: bool):
+    """--bag-check: OptiTrack sanity check of a just-recorded bag, before anything (gp_uncertainty,
+    gp_explorer, retraining) uses it; pauses for the operator if it looks faulty."""
+    if not enabled or not (bag_dir / bag_name).exists():
+        return
+    from nav2_stack import bag_check as bc
+    problems, stats = bc.check_bag(bag_dir / bag_name)
+    if not problems:
+        bc.append_check(bag_dir, bag_name, "ok", [], stats)
+        return
+    ask_operator(node, bag_dir, bag_name, problems, stats)
+
+
+def check_live_pose(node: PoseWatcher, bag_dir: Path, label: str, enabled: bool):
+    """--bag-check: before a trial drives, the live pose must be recent and roughly level
+    (a flipped rigid body otherwise ends up in the bags, 12/06); pauses for the operator."""
+    if not enabled:
+        return
+    from nav2_stack import bag_check as bc
+    t_end = time.monotonic() + bc.LIVE_STALE_S
+    stamp0 = node.pose_stamp
+    while node.pose_stamp == stamp0 and time.monotonic() < t_end:   # a fresh pose
+        rclpy.spin_once(node, timeout_sec=0.1)
+    age = (time.monotonic() - node.pose_stamp) if node.pose_stamp else None
+    problem = bc.live_pose_problem(node.att, age)
+    if problem is None:
+        return
+    ask_operator(node, bag_dir, f"live pose before {label}", [problem])
+    rclpy.spin_once(node, timeout_sec=0.5)
+    age = (time.monotonic() - node.pose_stamp) if node.pose_stamp else None
+    now = bc.live_pose_problem(node.att, age)
+    log(f"live pose now: {now or 'ok'}")
+
+
 def record_recoveries(bag_dir: Path, bag_name: str, rows, outcome):
     """Append path_follower's drive-out recoveries of this trial attempt to
     bag_dir/recovery.csv (times are wall-clock s, bag times are the same clock).
@@ -1081,6 +1147,11 @@ def main():
                         help="waypoint-mode gp_dyn / dyn: tightest commanded turn |vx| / |wz| (m) a "
                              "dynamics trajectory may use (the kinematics radius; the real rover "
                              "turns ~4x wider); turns on the spot are never used. Default: 0.3")
+    parser.add_argument("--bag-check", default="true", type=parse_bool,
+                        help="OptiTrack sanity check (bag_check.py): the live pose before each trial "
+                             "and every finished bag (flipped attitude, missing / sparse pose, jumps, "
+                             "gaps); pauses for the operator (ros2 run nav2_stack bag_check_prompt "
+                             "BAG_DIR) when something looks faulty. Default: true")
     parser.add_argument("--dyn-hold-s", default=5.0, type=float,
                         help="waypoint-mode gp_dyn / dyn: seconds each command is held. Default: 5")
     parser.add_argument("--spiral-drive", default="path", choices=["path", "waypoints"],
@@ -1557,6 +1628,7 @@ def main():
                 with open(origin_csv, "w") as f:
                     f.write(f"x,y,z\n{x0:.4f},{y0:.4f},0.0\n"
                             f"{x0 + (x1 - x0) / d:.4f},{y0 + (y1 - y0) / d:.4f},0.0\n")
+            check_live_pose(pose_node, bag_dir, "initial_bag", args.bag_check)
             set_path_align(0, "initial_bag")
             with initial_bag_setup(pose_node, pattern is not None, live_mode):
                 for attempt in range(1, NO_MOVEMENT_MAX_ATTEMPTS + 1):
@@ -1576,6 +1648,8 @@ def main():
             if outcome == "recovery_failed":
                 outcome = "stalled"   # trapped; trial 1's pre-explorer escape / recovery takes over
             record_outcome(bag_dir, "initial_bag", outcome, initial_xy)
+            if outcome != "safety_stop":
+                check_finished_bag(pose_node, bag_dir, "initial_bag", args.bag_check)
             run_gp_uncertainty(gp_uncertainty_path, bag_dir, "initial_bag")
             if fs_cfg is not None:
                 record_deployed_model(bag_dir, "initial_bag", fs_cfg)
@@ -1608,6 +1682,7 @@ def main():
             # waypoint_mode dyn: the trial is a block of dynamics trajectories, bag dyn_NN
             bag_name = f"{'dyn' if args.waypoint_mode == 'dyn' else 'bag'}_{i:02d}"
             log(f"=== trial {i}/{args.n_trajectories} ({traj_name}) ===")
+            check_live_pose(pose_node, bag_dir, f"trial {i}", args.bag_check)
             set_path_align(i, bag_name)
 
             bag_path = bag_dir / bag_name
@@ -1712,6 +1787,8 @@ def main():
                     f.write(f"{bag_name},{int(rel)},{relax_state['t'] if rel else float('nan'):.1f},"
                             f"{relax_state['dist'] if rel else float('nan'):.3f},"
                             f"{args.lawnmower_relax_after:g},{outcome}\n")
+            if outcome != "safety_stop":
+                check_finished_bag(pose_node, bag_dir, bag_name, args.bag_check)
             run_gp_uncertainty(gp_uncertainty_path, bag_dir, bag_name)
             if fs_cfg is not None:
                 record_deployed_model(bag_dir, bag_name, fs_cfg)
@@ -1737,6 +1814,7 @@ def main():
                                    (p0[0], p0[1]) if p0 is not None else (math.nan, math.nan))
                     if fs_cfg is not None:
                         record_deployed_model(bag_dir, dyn_name, fs_cfg)
+                    check_finished_bag(pose_node, bag_dir, dyn_name, args.bag_check)
             maybe_retrain(pose_node, retrain_cfg, bag_dir, bag_dir / bag_name)
             if fs_cfg is not None and i >= fs_cfg["n_bootstrap"]:
                 if fs_cfg["async"] and i > fs_cfg["async_serial_trials"]:

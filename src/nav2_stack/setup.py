@@ -36,6 +36,7 @@ setup(
             'autonomous_trials = nav2_stack.autonomous_trials:main',
             'safety_watchdog = nav2_stack.safety_watchdog:main',
             'rover_pose = nav2_stack.rover_pose:main',
+            'bag_check_prompt = nav2_stack.bag_check:prompt_main',
         ],
     },
 )
