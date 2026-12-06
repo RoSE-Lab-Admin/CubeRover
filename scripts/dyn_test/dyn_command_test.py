@@ -67,6 +67,7 @@ class TestNode(Node):
         super().__init__("dyn_command_test")
         self.xy = self.yaw = None
         self.pose_stamp = 0.0
+        self.att = None          # (pitch, roll): step 0 of a terrain model's rollout
         self.safety_stop = False
         self.create_subscription(PoseStamped, topic, self._cb, 10)
 
@@ -75,6 +76,8 @@ class TestNode(Node):
         self.xy = (m.pose.position.x, m.pose.position.y)
         self.yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
         self.pose_stamp = time.monotonic()
+        self.att = (math.asin(max(-1.0, min(1.0, 2 * (q.w * q.y - q.z * q.x)))),
+                    math.atan2(2 * (q.w * q.x + q.y * q.z), 1 - 2 * (q.x * q.x + q.y * q.y)))
 
     def pose(self):
         return None if self.xy is None else (self.xy[0], self.xy[1], self.yaw)
@@ -129,7 +132,8 @@ def main():
     ap.add_argument("--abort-clearance", type=float, default=dx.ABORT_CLEARANCE)
     ap.add_argument("--wide-yaw-gain", type=float, default=dx.WIDE_YAW_GAIN)
     ap.add_argument("--model", type=Path, default=None,
-                    help="plain from-scratch MLP (.pt) that must also agree (optional)")
+                    help="from-scratch model (.pt: plain MLP, terrain MLP or slip GP) that must "
+                         "also agree (optional)")
     ap.add_argument("--pose-topic", default="/rover/pose")
     ap.add_argument("--auto", action="store_true", help="no confirmation before each command")
     ap.add_argument("--no-bag", action="store_true")

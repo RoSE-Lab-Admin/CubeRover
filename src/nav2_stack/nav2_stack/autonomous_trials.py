@@ -110,6 +110,7 @@ class PoseWatcher(Node):
         self.xy = None
         self.yaw = None
         self.pose_stamp = 0.0    # time.monotonic() of the latest pose (dynamics_explorer)
+        self.att = None          # (pitch, roll) rad of the latest pose (dynamics_explorer, terrain)
         self.safety_stop = False
         self.goal_result = None  # None | "succeeded" | "failed"
         self.trial_id = None     # results tagged with another trial's id are ignored
@@ -133,6 +134,8 @@ class PoseWatcher(Node):
         q = msg.pose.orientation
         self.yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         self.pose_stamp = time.monotonic()
+        self.att = (math.asin(max(-1.0, min(1.0, 2.0 * (q.w * q.y - q.z * q.x)))),
+                    math.atan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x * q.x + q.y * q.y)))
 
     def pose(self):
         return None if self.xy is None or self.yaw is None else (self.xy[0], self.xy[1], self.yaw)
@@ -1365,12 +1368,23 @@ def main():
     from nav2_stack.escape import Escaper, default_planner_id
     escaper = Escaper(pose_node, pose_node.pose, default_planner_id())
     explorer = None
+
+    def dyn_model():
+        """The model dynamics exploration's NN check uses: the deployed from-scratch checkpoint
+        (plain, terrain or slip GP), or retrain_dynamics' terrain checkpoint; None = none."""
+        if fs_cfg is not None:
+            return fs_cfg["current_weights_path"]
+        if retrain_cfg is not None and retrain_cfg.get("terrain"):
+            return retrain_cfg["current_weights_path"]
+        return None
+    dyn_terrain = ((fs_cfg is not None and (fs_cfg["terrain"] or fs_cfg["terrain_gp"]))
+                   or (retrain_cfg is not None and retrain_cfg["terrain"]))
     if args.waypoint_mode in ("gp_dyn", "dyn"):
         from nav2_stack.dynamics_explorer import DynamicsExplorer, MIN_CLEARANCE, ABORT_CLEARANCE
         explorer = DynamicsExplorer(pose_node, escaper, bag_dir, parsed["fmean"], parsed["fstd"],
                                     select=args.dyn_select, hold_s=args.dyn_hold_s,
                                     history=parsed["nn_history_steps"],
-                                    min_radius=args.dyn_min_radius, log=log)
+                                    min_radius=args.dyn_min_radius, terrain=dyn_terrain, log=log)
         log(f"waypoint mode {args.waypoint_mode}: dynamics-exploration trajectories "
             f"({args.dyn_select}, {len(explorer.cands)} candidate commands held "
             f"{args.dyn_hold_s:g} s, none slower than MPPI's deadband or tighter than "
@@ -1378,8 +1392,10 @@ def main():
             f"kinematics and the current NN "
             f"all keep >= {MIN_CLEARANCE} m from obstacles; cancelled below {ABORT_CLEARANCE} m) -- "
             + (f"{args.dyn_ratio} after every gp trial" if args.waypoint_mode == "gp_dyn"
-               else f"{args.dyn_block_size} per trial, no gp trials"))
-        if fs_cfg is None:
+               else f"{args.dyn_block_size} per trial, no gp trials")
+            + ("; terrain model: its own rollout (measured / map pitch and roll, lateral) for the "
+               "NN check, and pitch / roll in the selection windows" if dyn_terrain else ""))
+        if fs_cfg is None and not (retrain_cfg is not None and retrain_cfg["terrain"]):
             log("WARNING: dynamics exploration without train_from_scratch: no NN check, "
                 "kinematics checks only")
     wait_for_nav2_active()
@@ -1603,8 +1619,7 @@ def main():
                 if msg != "not stuck":
                     log(f"pre-explorer escape: {'freed' if ok else 'not freed'} ({msg})")
                 if args.waypoint_mode == "dyn":
-                    if fs_cfg is not None:
-                        explorer.set_model(fs_cfg["current_weights_path"])
+                    explorer.set_model(dyn_model())
                     if reposition_for_dyn(explorer, pose_node, bag_dir, i):
                         p0 = pose_node.pose()
                         goal_xy = (p0[0], p0[1]) if p0 is not None else (math.nan, math.nan)
@@ -1714,8 +1729,7 @@ def main():
             # gp_dyn: the dynamics trajectories after the gp trial, in their own bag; the
             # retraining below then has both (a trapped rover skips them)
             if args.waypoint_mode == "gp_dyn" and not trapped and args.dyn_ratio > 0:
-                if fs_cfg is not None:
-                    explorer.set_model(fs_cfg["current_weights_path"])
+                explorer.set_model(dyn_model())
                 dyn_name = f"dyn_{i:02d}"
                 p0 = pose_node.pose()
                 if run_dyn_block(explorer, pose_node, bag_dir, dyn_name, args.dyn_ratio):

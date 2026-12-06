@@ -9,8 +9,8 @@ Safety rules (same as the trial modes):
 - Never slower than 0.08 m/s (`--min-vx`, MPPI's `VelocityDeadbandCritic`; so no turns on the spot),
   never tighter than 0.3 m commanded radius `|vx|/|wz|` (`--min-radius`).
 - A command is only driven if kinematics, kinematics at 0.25x the yaw rate (the real rover turns
-  much less than commanded), straight (no turning) and, with `--model`, a plain from-scratch MLP
-  all predict the footprint
+  much less than commanded), straight (no turning) and, with `--model`, a from-scratch model
+  (plain MLP, terrain MLP or slip GP) all predict the footprint
   stays >= 0.5 m from every lethal cell of the global costmap for the whole hold and the stop.
 - While driving it is cancelled (zero sent) as soon as the measured clearance drops below 0.4 m or
   the pose goes stale. Ctrl-C sends zero too.
@@ -43,7 +43,8 @@ Safety rules (same as the trial modes):
    Options: `--commands tight` (default, 16: 0.2 m/s at wz 0.36 / 0.54 / 0.63, 0.15 at 0.45,
    0.1 at 0.27, both directions, forward then the tight ones in reverse),
    `--commands short` (6), or your own `--commands "0.2,0.63;0.1,-0.27"`; `--model
-   .../from_scratch_weights/mlp128_trialNN.pt` to also require a trained plain MLP to agree;
+   .../from_scratch_weights/mlp128_trialNN.pt` (or `mlp128_terrain_trialNN.pt`, `slip_gp_trialNN.pt`)
+   to also require a trained model to agree;
    `--hold 5`; `--auto` (no questions). Re-running with the same `--out` appends.
 4. Analyse with the system python (`/usr/bin/python3`: the cuda_end venv has no matplotlib), ROS sourced:
    ```bash
