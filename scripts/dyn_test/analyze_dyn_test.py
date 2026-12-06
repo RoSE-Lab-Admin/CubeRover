@@ -31,7 +31,8 @@ POSE_TOPIC = "/rover/pose"
 CMD_OUT = "/roseybot_base_controller/cmd_vel_out"
 CMD = "/cmd_vel"
 RAMP_AX, RAMP_AZ = 0.5, 0.211666666667          # nav2_param2.yaml rate_limiter_ax / _az
-COLORS = {"measured": "#222222", "kinematics": "#257de0", "wide_turn": "#f47230", "nn": "#00b894"}
+COLORS = {"measured": "#222222", "kinematics": "#257de0", "wide_turn": "#f47230", "straight": "#6a4ce2",
+          "nn": "#00b894"}
 
 
 def read_bag(bag_dir):
@@ -156,7 +157,7 @@ def main():
     a.mkdir(exist_ok=True)
     cols = ["idx", "vx", "wz", "r_cmd", "outcome", "held_s", "lag", "ramp_err_vx", "ramp_err_wz",
             "v", "w", "speed_gain", "yaw_gain", "r_real",
-            *[f"{p}_{n}" for p in ("err25", "err_end", "yaw_err_end") for n in ("kinematics", "wide_turn", "nn")],
+            *[f"{p}_{n}" for p in ("err25", "err_end", "yaw_err_end") for n in ("kinematics", "wide_turn", "straight", "nn")],
             "min_clr", "min_pred_clr"]
     with open(a / "summary.csv", "w", newline="") as f:
         w = csv.writer(f)
@@ -166,12 +167,12 @@ def main():
                         else (f"{r[c]:.4f}" if isinstance(r[c], float) else r[c]) for c in cols])
     fmt = lambda v, f="{:.2f}": "-" if v is None or (isinstance(v, float) and (math.isnan(v) or math.isinf(v))) else f.format(v)
     print(f"{'cmd vx/wz':>13} {'r_cmd':>5} {'r_real':>6} {'yaw_g':>5} {'spd_g':>5} {'lag':>4}  "
-          f"{'err2.5 s kin/wide/nn (m)':>25}  {'end kin/wide/nn (m)':>21}  {'clr meas/pred':>13}  outcome")
+          f"{'err2.5 s kin/wide/str/nn (m)':>30}  {'end kin/wide/str/nn (m)':>26}  {'clr meas/pred':>13}  outcome")
     for r in res:
-        e25 = "/".join(fmt(r.get(f"err25_{n}")) for n in ("kinematics", "wide_turn", "nn"))
-        ee = "/".join(fmt(r.get(f"err_end_{n}")) for n in ("kinematics", "wide_turn", "nn"))
+        e25 = "/".join(fmt(r.get(f"err25_{n}")) for n in ("kinematics", "wide_turn", "straight", "nn"))
+        ee = "/".join(fmt(r.get(f"err_end_{n}")) for n in ("kinematics", "wide_turn", "straight", "nn"))
         print(f"{r['vx']:+.2f}/{r['wz']:+.2f} {fmt(r['r_cmd']):>5} {fmt(r.get('r_real')):>6} "
-              f"{fmt(r.get('yaw_gain')):>5} {fmt(r.get('speed_gain')):>5} {fmt(r['lag']):>4}  {e25:>25}  {ee:>21}  "
+              f"{fmt(r.get('yaw_gain')):>5} {fmt(r.get('speed_gain')):>5} {fmt(r['lag']):>4}  {e25:>30}  {ee:>26}  "
               f"{r['min_clr']:.2f}/{r['min_pred_clr']:.2f}  {r['outcome']}")
     re = [(r.get("ramp_err_vx"), r.get("ramp_err_wz")) for r in res if r.get("ramp_err_vx") is not None]
     if re:

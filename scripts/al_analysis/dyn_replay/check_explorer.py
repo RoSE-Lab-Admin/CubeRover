@@ -34,8 +34,8 @@ for sel in ('cosine','distance','random'):
         starts=[segs[-1][-1,:3].astype(float) for b,segs in d.items()]
         cnts=[]; t=time.time()
         for s in starts:
-            clr=X.rollout_clearance(s); cnts.append(((clr.min(1)>=MIN_CLEARANCE).sum(), (clr[:,0]>=MIN_CLEARANCE).sum(), (clr[:,1]>=MIN_CLEARANCE).sum(), (clr[:,2]>=MIN_CLEARANCE).sum()))
-        c=np.array(cnts); print(f"feasibility at {len(starts)} GP end poses ({(time.time()-t)/len(starts):.2f} s each): all three median {np.median(c[:,0]):.0f}, none {np.mean(c[:,0]==0)*100:.0f}%; kin {np.median(c[:,1]):.0f}, wide {np.median(c[:,2]):.0f}, NN {np.median(c[:,3]):.0f}")
+            clr=X.rollout_clearance(s); cnts.append([(clr.min(1)>=MIN_CLEARANCE).sum()]+[(clr[:,j]>=MIN_CLEARANCE).sum() for j in range(clr.shape[1])])
+        c=np.array(cnts); print(f"feasibility at {len(starts)} GP end poses ({(time.time()-t)/len(starts):.2f} s each): all checks median {np.median(c[:,0]):.0f}/{len(X.cands)}, none {np.mean(c[:,0]==0)*100:.0f}%; per rollout (kin, wide, straight, NN) " + ", ".join(f"{np.median(c[:,j]):.0f}" for j in range(1, c.shape[1])))
         t=time.time(); data=X.dataset(); print('dataset windows',data.shape,f'{time.time()-t:.1f}s')
     else:
         X.set_model(sorted((D/'from_scratch_weights').glob('mlp128_trial*.pt'))[-1]); X._bag_windows=Xc._bag_windows

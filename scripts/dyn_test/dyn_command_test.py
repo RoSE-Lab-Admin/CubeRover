@@ -6,15 +6,16 @@ everything for analyze_dyn_test.py.
 Per command:
   1. stop (zero until the applied command, cmd_vel_out, has settled)
   2. predict its path from the current pose: kinematics, kinematics at --wide-yaw-gain x the yaw
-     rate, and (with --model) a plain from-scratch MLP; it may only be driven if every predicted
+     rate, straight (no turning), and (with --model) a plain from-scratch MLP; it may only be
+     driven if every predicted
      footprint keeps >= --min-clearance (0.5 m) from the costmap's LETHAL cells. If the next
      command is not allowed here, the first allowed one later in the list goes first; if none is
      allowed, you are asked to move the rover (joystick) to open space.
   3. you confirm (Enter = drive, s = skip, q = quit; --auto: no questions)
   4. drive it open loop on /cmd_vel for --hold s; cancelled (zero) when the measured clearance
      drops below --abort-clearance (0.4 m) or the pose goes stale; Ctrl-C stops the rover too.
-Commands tighter than --min-radius (commanded |vx|/|wz|, 0.3 m as in the trial modes) and turns
-on the spot are refused.
+Commands slower than --min-vx (0.08 m/s, MPPI's deadband) or tighter than --min-radius
+(commanded |vx|/|wz|, 0.3 m), as in the trial modes, are refused.
 
 Output in --out DIR: bag/ (ros2 bag record of the trial topics), commands.csv (one row per
 command: times, poses, outcome, predicted / measured clearance), predictions.pkl (the predicted
@@ -48,15 +49,15 @@ from nav2_stack.escape import Escaper, LETHAL, default_planner_id
 # none tighter than 0.3 m commanded: 0.2/0.63 = 0.32 m is MPPI's full lock at full speed)
 PRESETS = {
     "tight": [(0.20, 0.36), (0.20, -0.36), (0.20, 0.54), (0.20, -0.54), (0.20, 0.63), (0.20, -0.63),
-              (0.15, 0.45), (0.15, -0.45), (0.10, 0.27), (0.10, -0.27), (0.05, 0.09), (0.05, -0.09),
+              (0.15, 0.45), (0.15, -0.45), (0.10, 0.27), (0.10, -0.27),
               (-0.20, 0.63), (-0.20, -0.63), (-0.15, 0.45), (-0.15, -0.45),
-              (-0.10, 0.27), (-0.10, -0.27), (-0.05, 0.09), (-0.05, -0.09)],
+              (-0.10, 0.27), (-0.10, -0.27)],
     "short": [(0.20, 0.36), (0.20, 0.63), (0.20, -0.63), (0.10, 0.27), (-0.20, 0.63), (-0.10, -0.27)],
 }
-ROLLOUT_NAMES = ["kinematics", "wide_turn", "nn"]
+ROLLOUT_NAMES = ["kinematics", "wide_turn", "straight", "nn"]
 CSV_FIELDS = ["idx", "vx", "wz", "r_cmd", "outcome", "t_start", "t_end", "held_s",
               "x0", "y0", "yaw0", "x1", "y1", "yaw1", "min_clearance",
-              "pred_clr_kinematics", "pred_clr_wide_turn", "pred_clr_nn"]
+              "pred_clr_kinematics", "pred_clr_wide_turn", "pred_clr_straight", "pred_clr_nn"]
 
 
 class TestNode(Node):
@@ -120,6 +121,8 @@ def main():
     ap.add_argument("--commands", default="tight",
                     help=f"preset ({', '.join(PRESETS)}) or 'vx,wz;vx,wz;...'. Default: tight")
     ap.add_argument("--hold", type=float, default=dx.HOLD_S, help="s each command is held (5)")
+    ap.add_argument("--min-vx", type=float, default=dx.MIN_VX,
+                    help="slowest |vx| (m/s) allowed (0.08 = MPPI's VelocityDeadbandCritic)")
     ap.add_argument("--min-radius", type=float, default=dx.MIN_CMD_RADIUS,
                     help="tightest commanded |vx|/|wz| (m) allowed (0.3)")
     ap.add_argument("--min-clearance", type=float, default=dx.MIN_CLEARANCE)
@@ -137,9 +140,10 @@ def main():
     dx.MIN_CLEARANCE, dx.ABORT_CLEARANCE, dx.WIDE_YAW_GAIN = (
         args.min_clearance, args.abort_clearance, args.wide_yaw_gain)
     cmds = parse_commands(args.commands)
-    bad = [c for c in cmds if abs(c[0]) < 1e-9 or abs(c[0]) < args.min_radius * abs(c[1]) - 1e-9]
+    bad = [c for c in cmds if abs(c[0]) < args.min_vx - 1e-9 or abs(c[0]) < args.min_radius * abs(c[1]) - 1e-9]
     if bad:
-        sys.exit(f"refused (on the spot or tighter than {args.min_radius} m commanded): {bad}")
+        sys.exit(f"refused (slower than {args.min_vx} m/s or tighter than {args.min_radius} m "
+                 f"commanded): {bad}")
     args.out.mkdir(parents=True, exist_ok=True)
 
     from nav2_stack.autonomous_trials import BAG_TOPICS, parse_nav2_param_yaml
@@ -174,13 +178,13 @@ def main():
         sys.exit("the rover is in or off the map's obstacles (clearance 0) -- drive it into the open first")
     esc._load_costmap = lambda *a, **k: True
     X = dx.DynamicsExplorer(node, esc, args.out, parsed["fmean"], parsed["fstd"], select="random",
-                            hold_s=args.hold, history=parsed["nn_history_steps"], min_radius=0.0,
+                            hold_s=args.hold, history=parsed["nn_history_steps"], min_radius=0.0, min_vx=0.0,
                             log=print)
     X.cands = [(float(v), float(w)) for v, w in cmds]
     X.profiles = [dx.applied_profile(v, w, args.hold) for v, w in X.cands]
     if args.model is not None:
         X.set_model(args.model)
-    names = ROLLOUT_NAMES[:2] + (["nn"] if X.nn is not None else [])
+    names = ROLLOUT_NAMES[:3] + (["nn"] if X.nn is not None else [])
     print(f"{len(cmds)} commands, held {args.hold:g} s; allowed if {' + '.join(names)} keep >= "
           f"{dx.MIN_CLEARANCE} m (wide turn: {dx.WIDE_YAW_GAIN}x yaw rate); cancelled below "
           f"{dx.ABORT_CLEARANCE} m")
@@ -288,7 +292,7 @@ def main():
                 bag.kill()
         node.destroy_node()
         rclpy.shutdown()
-    print(f"\n{n} command(s) driven -> {args.out}\n  analyse: python3 scripts/dyn_test/analyze_dyn_test.py {args.out}")
+    print(f"\n{n} command(s) driven -> {args.out}\n  analyse: /usr/bin/python3 scripts/dyn_test/analyze_dyn_test.py {args.out}")
 
 
 if __name__ == "__main__":

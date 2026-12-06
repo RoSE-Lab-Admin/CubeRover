@@ -7,14 +7,15 @@ One trajectory:
   1. stop: send zero until the base controller's applied command (cmd_vel_out) is ~0
      (escape.Escaper._settle), so the rollouts below can start from rest (and the NN's
      history is zeros, as assumed).
-  2. candidates: CANDIDATE_VX x CANDIDATE_WZ without vx = 0 (no turns on the spot) and
-     without turns tighter than min_radius (commanded |vx| / |wz|; 72 with 0.3 m). Each one's
-     applied command sequence is simulated through the base controller's rate limiter
-     (ramp up, hold HOLD_S, ramp back to 0) and rolled out three ways from the current pose:
-     kinematics, kinematics with the yaw rate x WIDE_YAW_GAIN (the real rover turns much less
-     than commanded, escape.py: 0.17-0.29x), and the current NN (train_from_scratch's deployed
-     plain MLP, when there is one). A candidate is feasible only if the rover's footprint keeps
-     >= MIN_CLEARANCE from every LETHAL cell of the global costmap in all three.
+  2. candidates: CANDIDATE_VX x CANDIDATE_WZ without |vx| < min_vx (MPPI's deadband, so no
+     turns on the spot either) and without turns tighter than min_radius (commanded |vx| / |wz|;
+     66 with 0.08 m/s and 0.3 m). Each one's applied command sequence is simulated through the
+     base controller's rate limiter (ramp up, hold HOLD_S, ramp back to 0) and rolled out from the
+     current pose: kinematics, kinematics with the yaw rate x WIDE_YAW_GAIN (the real rover turns
+     much less than commanded), straight (no turning at all: 12/06 test, slow commands turned at
+     only 0.02-0.17x the command), and the current NN (train_from_scratch's deployed plain MLP,
+     when there is one). A candidate is feasible only if the rover's footprint keeps
+     >= MIN_CLEARANCE from every LETHAL cell of the global costmap in all of them.
   3. selection among the feasible ones (select):
        cosine   -- lowest similarity to the data so far: for every 5-step input window of the
                    candidate (the NN's normalized [vx, wz] history, as dynamics_retrain builds
@@ -46,6 +47,9 @@ MIN_CLEARANCE = 0.5     # m from LETHAL, every rollout, the whole trajectory (st
 ABORT_CLEARANCE = 0.4   # m: measured footprint clearance below this cancels the trajectory
 WIDE_YAW_GAIN = 0.25    # x commanded yaw rate for the wide-turn kinematics rollout (escape.py:
                         # real 0.17-0.29x at 0.2 m/s)
+MIN_VX = 0.08           # m/s: slowest |vx| (nav2_param2.yaml VelocityDeadbandCritic deadband_velocities[0]:
+                        # MPPI avoids slower; 12/06 test: at 0.05 m/s the rover moved ~0.1 m in 5 s
+                        # and barely turned)
 MIN_CMD_RADIUS = 0.3    # m: tightest commanded turn |vx| / |wz| (= kinematics' radius; the real
                         # rover turns ~4x wider). No turns on the spot (vx = 0). MPPI's full lock at
                         # full speed is 0.2 / 0.63 = 0.32 m; it goes tighter in ~5 % of its turning
@@ -87,7 +91,8 @@ def windows(cmds, fmean, fstd, history=HISTORY, pad=True):
 
 class DynamicsExplorer:
     def __init__(self, node, escaper, bag_dir: Path, fmean, fstd, select="cosine",
-                 hold_s=HOLD_S, history=HISTORY, min_radius=MIN_CMD_RADIUS, log=print):
+                 hold_s=HOLD_S, history=HISTORY, min_radius=MIN_CMD_RADIUS, min_vx=MIN_VX,
+                 log=print):
         if select not in SELECT_MODES:
             raise ValueError(f"select must be one of {SELECT_MODES}")
         self.node = node              # PoseWatcher: pose(), pose_stamp, safety_stop
@@ -100,7 +105,7 @@ class DynamicsExplorer:
         self.history = history
         self.log = log
         self.cands = [(float(v), float(w)) for v in CANDIDATE_VX for w in CANDIDATE_WZ
-                      if abs(v) > 1e-9 and abs(v) >= min_radius * abs(w) - 1e-9]
+                      if abs(v) >= min_vx - 1e-9 and abs(v) >= min_radius * abs(w) - 1e-9]
         self.profiles = [applied_profile(v, w, hold_s) for v, w in self.cands]
         self.cand_win = [windows(p, self.fmean, self.fstd, history) for p in self.profiles]
         self._bag_windows = {}        # bag path -> windows (finished bags only)
@@ -191,7 +196,7 @@ class DynamicsExplorer:
 
     def rollout_clearance(self, pose):
         """(C, n_rollouts) minimum footprint clearance of every candidate per rollout
-        [kinematics, wide turn, NN (if any)]."""
+        [kinematics, wide turn, straight, NN (if any)]."""
         out = []
         for x, y, th in self.rollouts(pose):
             out.append(self._clearance_many(x.ravel(), y.ravel(), th.ravel()).reshape(x.shape).min(1))
@@ -199,12 +204,13 @@ class DynamicsExplorer:
 
     def rollouts(self, pose):
         """Predicted paths of every candidate from pose: a list over [kinematics, wide turn,
-        NN (if any)] of (x, y, th) arrays (C, n + 1), one pose per DT from the start."""
+        straight, NN (if any)] of (x, y, th) arrays (C, n + 1), one pose per DT from the start."""
         n = max(len(p) for p in self.profiles)
         P = np.zeros((len(self.cands), n, 2), np.float32)
         for k, p in enumerate(self.profiles):
             P[k, :len(p)] = p
-        rollouts = [(P[..., 0] * DT, P[..., 1] * DT), (P[..., 0] * DT, P[..., 1] * DT * WIDE_YAW_GAIN)]
+        rollouts = [(P[..., 0] * DT, P[..., 1] * DT), (P[..., 0] * DT, P[..., 1] * DT * WIDE_YAW_GAIN),
+                    (P[..., 0] * DT, np.zeros_like(P[..., 1]))]
         if self.nn is not None:
             import torch
             hist = np.concatenate([np.zeros((len(self.cands), self.history, 2), np.float32), P], 1)

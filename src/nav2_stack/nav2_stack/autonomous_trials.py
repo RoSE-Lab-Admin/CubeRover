@@ -1373,8 +1373,9 @@ def main():
                                     min_radius=args.dyn_min_radius, log=log)
         log(f"waypoint mode {args.waypoint_mode}: dynamics-exploration trajectories "
             f"({args.dyn_select}, {len(explorer.cands)} candidate commands held "
-            f"{args.dyn_hold_s:g} s, none on the spot or tighter than {args.dyn_min_radius:g} m "
-            f"commanded; feasible if kinematics, wide-turn kinematics and the current NN "
+            f"{args.dyn_hold_s:g} s, none slower than MPPI's deadband or tighter than "
+            f"{args.dyn_min_radius:g} m commanded; feasible if kinematics, wide-turn and straight "
+            f"kinematics and the current NN "
             f"all keep >= {MIN_CLEARANCE} m from obstacles; cancelled below {ABORT_CLEARANCE} m) -- "
             + (f"{args.dyn_ratio} after every gp trial" if args.waypoint_mode == "gp_dyn"
                else f"{args.dyn_block_size} per trial, no gp trials"))

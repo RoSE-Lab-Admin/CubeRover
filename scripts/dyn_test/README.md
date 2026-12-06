@@ -6,9 +6,11 @@ real rover with exactly the safety rules of `waypoint_mode:=gp_dyn` / `dyn`
 with the predicted paths the safety check uses.
 
 Safety rules (same as the trial modes):
-- Never a turn on the spot, never tighter than 0.3 m commanded radius `|vx|/|wz|` (`--min-radius`).
+- Never slower than 0.08 m/s (`--min-vx`, MPPI's `VelocityDeadbandCritic`; so no turns on the spot),
+  never tighter than 0.3 m commanded radius `|vx|/|wz|` (`--min-radius`).
 - A command is only driven if kinematics, kinematics at 0.25x the yaw rate (the real rover turns
-  much less than commanded) and, with `--model`, a plain from-scratch MLP all predict the footprint
+  much less than commanded), straight (no turning) and, with `--model`, a plain from-scratch MLP
+  all predict the footprint
   stays >= 0.5 m from every lethal cell of the global costmap for the whole hold and the stop.
 - While driving it is cancelled (zero sent) as soon as the measured clearance drops below 0.4 m or
   the pose goes stale. Ctrl-C sends zero too.
@@ -38,14 +40,14 @@ Safety rules (same as the trial modes):
    command that is not allowed where the rover is gets postponed (the first allowed one later in the
    list goes first); if none is allowed it asks you to move the rover (joystick) and press Enter.
 
-   Options: `--commands tight` (default, 20: 0.2 m/s at wz 0.36 / 0.54 / 0.63, 0.15 at 0.45,
-   0.1 at 0.27, 0.05 at 0.09, both directions, forward then the tight ones in reverse),
+   Options: `--commands tight` (default, 16: 0.2 m/s at wz 0.36 / 0.54 / 0.63, 0.15 at 0.45,
+   0.1 at 0.27, both directions, forward then the tight ones in reverse),
    `--commands short` (6), or your own `--commands "0.2,0.63;0.1,-0.27"`; `--model
    .../from_scratch_weights/mlp128_trialNN.pt` to also require a trained plain MLP to agree;
    `--hold 5`; `--auto` (no questions). Re-running with the same `--out` appends.
-4. Analyse (system python, ROS sourced):
+4. Analyse with the system python (`/usr/bin/python3`: the cuda_end venv has no matplotlib), ROS sourced:
    ```bash
-   python3 scripts/dyn_test/analyze_dyn_test.py ~/AL_scripts/dyn_test_MM_DD_HHMM
+   /usr/bin/python3 scripts/dyn_test/analyze_dyn_test.py ~/AL_scripts/dyn_test_MM_DD_HHMM
    ```
    Prints per command the measured turn radius vs the commanded one, the yaw and speed gain in the
    steady part of the hold (the wide-turn check assumes 0.25), the delay `/cmd_vel` -> applied, the
