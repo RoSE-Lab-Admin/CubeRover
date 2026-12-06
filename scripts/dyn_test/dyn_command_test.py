@@ -189,8 +189,11 @@ def main():
         bag_path = args.out / "bag"
         if bag_path.exists():
             bag_path = args.out / f"bag_{time.strftime('%H%M%S')}"
-        bag = subprocess.Popen(["ros2", "bag", "record", *BAG_TOPICS, "-o", str(bag_path)],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+        # the recorder's keyboard controls read this terminal: with them input() got EOF (12/06)
+        bag = subprocess.Popen(["ros2", "bag", "record", "--disable-keyboard-controls", *BAG_TOPICS,
+                                "-o", str(bag_path)],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.STDOUT)
         time.sleep(2.0)
         print(f"recording {bag_path}")
 
