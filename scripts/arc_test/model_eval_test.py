@@ -5,7 +5,7 @@ with their final dynamics models. One bag per run; score with model_eval_analyze
 Nav2 must already be running (ros2 launch nav2_stack nav2.launch.py). Each
 configuration is NAME=BAG_DIR:on|off -- the newest from_scratch_weights
 checkpoint in BAG_DIR is loaded (neural_network), "on" = rate limiter on (the
-Pi's limits 0.5 m/s^2 / 0.2117 rad/s^2 on the predicted velocities), "off" = off.
+Pi's limits 0.5 m/s^2 / 0.4 rad/s^2 (0.2117 before 12/09) on the predicted velocities), "off" = off.
 
 Every test is defined relative to the rover's pose when it starts (the rover
 cannot be parked at a chosen heading), so each configuration drives exactly
@@ -46,7 +46,7 @@ from nav2_stack import autonomous_trials as at  # noqa: E402
 # kept MPPI from ever trying a hard turn
 LIMITER = {
     'on': {'rate_limiter_enabled': True, 'ax_max': 2.0, 'ax_min': -2.0, 'az_max': 7.0,
-           'rate_limiter_ax': 0.5, 'rate_limiter_az': 0.211666666667},
+           'rate_limiter_ax': 0.5, 'rate_limiter_az': 0.4},
     'off': {'rate_limiter_enabled': False, 'ax_max': 2.0, 'ax_min': -2.0, 'az_max': 7.0},
 }
 # (name, kind, params)

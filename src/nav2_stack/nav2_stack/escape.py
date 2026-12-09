@@ -61,7 +61,8 @@ ARC_RADIUS = 1.2            # m, the real radius of a full-lock arc at SPEED (st
 # RAMP_AX / RAMP_AZ, actual yaw rate = YAW_GAIN x the applied wz (11/30 bags: 0.22, quartiles
 # 0.17-0.29 = YAW_GAIN_RANGE, an arc must be valid for the whole range).
 RAMP_AX = 0.5               # m/s^2, Pi linear.x.max_acceleration (nav2_param2.yaml rate_limiter_ax)
-RAMP_AZ = 0.211666666667    # rad/s^2, Pi angular.z.max_acceleration (rate_limiter_az)
+RAMP_AZ = 0.4               # rad/s^2, Pi angular.z.max_acceleration (rate_limiter_az); 0.2117 before
+                            # 12/09 (raised: turns start ~2x sooner, same current, no faults)
 YAW_GAIN = 0.22
 YAW_GAIN_RANGE = (0.17, 0.29)
 FINE_RES = 0.05             # m, geometry is judged on a copy of the costmap at least this fine
@@ -86,7 +87,7 @@ DRIVE_DEPTH_TOL = 0.06      # m deeper the rover may get before the drive stops 
 # Before driving: send zero until the base controller's applied command has settled (bag 35:
 # MPPI's last command was reverse + left, the rate limiter still applied +0.53 rad/s when the
 # escape started and the "forward arc right" first turned left; the arcs are simulated from rest)
-SETTLE_TIMEOUT = 4.0        # s (full lock -> 0 takes 3 s at RAMP_AZ)
+SETTLE_TIMEOUT = 4.0        # s (full lock -> 0 takes 1.6 s at RAMP_AZ, 3 s before 12/09)
 SETTLE_VX, SETTLE_WZ = 0.02, 0.03   # m/s, rad/s: applied command counts as stopped below these
 SETTLE_HOLD = 0.3           # s it must stay below them (messages received after the zero started)
 # recovery.py drive-out: a motion must end at least this clear of every obstacle (bag 35: the

@@ -45,7 +45,7 @@ struct OptimizerSettings
   bool rate_limiter_enabled{false};
   float rate_limiter_timeout{0.5f};  // s; base controller cmd_vel_timeout
   float rate_limiter_ax{0.5f};       // m/s^2; base controller linear.x.max_acceleration
-  float rate_limiter_az{0.211666666667f};  // rad/s^2; angular.z.max_acceleration
+  float rate_limiter_az{0.4f};  // rad/s^2; angular.z.max_acceleration (0.2117 before 12/09)
 };
 
 }  // namespace mppi::models

@@ -55,7 +55,7 @@ class RoverSim(Node):
         self.declare_parameter('residual', [0.0, 0.0])
         self.declare_parameter('limit_rate', 10.0)       # Hz, controller_manager update_rate
         self.declare_parameter('accel_vx', 0.5)          # m/s^2, linear.x.max_acceleration (Pi)
-        self.declare_parameter('accel_wz', 0.211666666667)  # rad/s^2, angular.z.max_acceleration
+        self.declare_parameter('accel_wz', 0.4)  # rad/s^2, angular.z.max_acceleration (0.2117 before 12/09)
         self.declare_parameter('geometry_offset', True)  # publish the rigid body offset from the rover
         self.declare_parameter('base_height', 0.2644)    # m, base_link above the ground (URDF)
         self.declare_parameter('rover_tf', True)         # publish the rover's own odom/base_footprint/base_link TF

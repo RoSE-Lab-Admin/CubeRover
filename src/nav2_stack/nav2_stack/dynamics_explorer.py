@@ -50,7 +50,7 @@ from nav2_stack.escape import RAMP_AX, RAMP_AZ
 
 CANDIDATE_VX = np.round(np.arange(-0.20, 0.2001, 0.05), 3) + 0.0     # m/s (MPPI vx limits)
 CANDIDATE_WZ = np.round(np.linspace(-0.63, 0.63, 15), 3)         # rad/s (MPPI wz_max)
-HOLD_S = 5.0            # s each command is held (wz needs ~3 s to ramp to full lock)
+HOLD_S = 5.0            # s each command is held (wz needs ~1.6 s to ramp to full lock, ~3 s before 12/09)
 DT = 0.1                # s, cmd_vel_out / NN step
 MIN_CLEARANCE = 0.5     # m from LETHAL, every rollout, the whole trajectory (start included)
 ABORT_CLEARANCE = 0.4   # m: measured footprint clearance below this cancels the trajectory

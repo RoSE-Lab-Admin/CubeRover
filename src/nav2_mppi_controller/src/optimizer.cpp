@@ -95,7 +95,7 @@ void Optimizer::getParams()
   getParam(s.rate_limiter_enabled, "rate_limiter_enabled", false);
   getParam(s.rate_limiter_timeout, "rate_limiter_timeout", 0.5f);
   getParam(s.rate_limiter_ax, "rate_limiter_ax", 0.5f);
-  getParam(s.rate_limiter_az, "rate_limiter_az", 0.211666666667f);
+  getParam(s.rate_limiter_az, "rate_limiter_az", 0.4f);
 
   s.base_constraints.ax_max = std::abs(s.base_constraints.ax_max);
   if (s.base_constraints.ax_min > 0.0) {

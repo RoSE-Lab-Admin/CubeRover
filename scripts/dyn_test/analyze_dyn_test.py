@@ -30,7 +30,7 @@ import numpy as np
 POSE_TOPIC = "/rover/pose"
 CMD_OUT = "/roseybot_base_controller/cmd_vel_out"
 CMD = "/cmd_vel"
-RAMP_AX, RAMP_AZ = 0.5, 0.211666666667          # nav2_param2.yaml rate_limiter_ax / _az
+RAMP_AX, RAMP_AZ = 0.5, 0.211666666667          # sessions before 12/09 (later ones store their ramp_az)
 COLORS = {"measured": "#222222", "kinematics": "#257de0", "wide_turn": "#f47230", "straight": "#6a4ce2",
           "nn": "#00b894"}
 
@@ -115,7 +115,7 @@ def analyse(d):
         tm = win[:, 0] - ta
         res["meas"] = (tm, meas)
         # steady part of the hold: both ramps done
-        ramp = max(abs(vx) / RAMP_AX, abs(wz) / RAMP_AZ)
+        ramp = max(abs(vx) / RAMP_AX, abs(wz) / pr.get("ramp_az", RAMP_AZ))
         s0, s1 = ramp + 0.3, min(held, pr["profile"].shape[0] * dt)
         st = (tm >= s0) & (tm <= s1)
         if st.sum() >= 20 and s1 - s0 >= 0.8:

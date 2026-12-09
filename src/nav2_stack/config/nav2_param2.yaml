@@ -74,7 +74,7 @@ controller_server:
       rate_limiter_enabled: false # off (10/14): with the limiter, arcs held 0-4/8 vs 6/8 without (fixed tests 10/13-14)
       rate_limiter_timeout: 0.5 # s; base controller cmd_vel_timeout
       rate_limiter_ax: 0.5 # m/s^2; Pi linear.x.max_acceleration
-      rate_limiter_az: 0.211666666667 # rad/s^2; Pi angular.z.max_acceleration
+      rate_limiter_az: 0.4 # rad/s^2; Pi angular.z.max_acceleration (0.2117 before 12/09)
       iteration_count: 1
       temperature: 0.3 # 10/14 experiment: back to the old value (0.1 since 10/09); selectiveness of trajectories by their costs (lower = favour the best samples more, less averaging toward straight)
       gamma: 0.015 # guide says you prob wont need to change

@@ -15,7 +15,8 @@ Per command:
   4. drive it open loop on /cmd_vel for --hold s; cancelled (zero) when the measured clearance
      drops below --abort-clearance (0.4 m) or the pose goes stale; Ctrl-C stops the rover too.
 Commands slower than --min-vx (0.08 m/s, MPPI's deadband) or tighter than --min-radius
-(commanded |vx|/|wz|, 0.3 m), as in the trial modes, are refused.
+(commanded |vx|/|wz|, 0.3 m; 0.2 m for the boost preset), as in the trial modes, are refused, as
+are commands beyond the base controller's 0.3 m/s / 1.0 rad/s.
 
 Output in --out DIR: bag/ (ros2 bag record of the trial topics), commands.csv (one row per
 command: times, poses, outcome, predicted / measured clearance), predictions.pkl (the predicted
@@ -53,7 +54,22 @@ PRESETS = {
               (-0.20, 0.63), (-0.20, -0.63), (-0.15, 0.45), (-0.15, -0.45),
               (-0.10, 0.27), (-0.10, -0.27)],
     "short": [(0.20, 0.36), (0.20, 0.63), (0.20, -0.63), (0.10, 0.27), (-0.20, 0.63), (-0.10, -0.27)],
+    # 12/09: how tight can it turn faster / with more yaw rate (joystick turbo: 0.35 m/s, 1.0 rad/s;
+    # the base controller caps 0.3 m/s, 1.0 rad/s). Beyond MPPI's 0.2 / 0.63; per speed gentle to
+    # tight, both directions, then reverse at 0.3. Tightest 0.2 m commanded (0.2 / 1.0): the inner
+    # wheels still roll forward (half track 0.17 m), so no turn on the spot. Use with --hold auto.
+    "boost": [(v, s * w) for v in (0.20, 0.25, 0.30) for w in (0.63, 0.80, 1.00) for s in (1, -1)]
+             + [(-0.30, 0.63), (-0.30, -0.63), (-0.30, 1.00), (-0.30, -1.00)],
+    # 12/09: the same turns with a faster angular ramp on the Pi (angular.z.max_acceleration),
+    # within the motor limit vx + 0.17 |wz| <= ~0.43 m/s (faster outer wheels faulted, 12/09)
+    "ramp": [(0.20, 0.63), (0.20, -0.63), (0.20, 0.80), (0.20, -0.80), (0.20, 1.00), (0.20, -1.00),
+             (0.25, 0.80), (0.25, -0.80), (-0.20, 0.80), (-0.20, -0.80)],
 }
+# the Pi's base controller limits (roseybot_controllers.yaml, live 12/09): faster is clipped there
+CTRL_MAX_VX, CTRL_MAX_WZ = 0.30, 1.00
+# preset-specific default for --min-radius (else the trial modes' dx.MIN_CMD_RADIUS)
+PRESET_MIN_RADIUS = {"boost": 0.2, "ramp": 0.2}
+BASE_CONTROLLER = "/roseybot_base_controller"
 ROLLOUT_NAMES = ["kinematics", "wide_turn", "straight", "nn"]
 CSV_FIELDS = ["idx", "vx", "wz", "r_cmd", "outcome", "t_start", "t_end", "held_s",
               "x0", "y0", "yaw0", "x1", "y1", "yaw1", "min_clearance",
@@ -112,6 +128,24 @@ def map_costmap(esc):
     esc._build(np.where(occ, LETHAL, 0).astype(np.uint8))
 
 
+def read_ramp_az(node, timeout=5.0):
+    """The base controller's angular.z.max_acceleration (rad/s^2), or 0.4 (since 12/09) with a
+    warning. Note: a value set at runtime may not be in effect until the controller is reconfigured
+    -- the analysis checks the real ramp in cmd_vel_out."""
+    from rcl_interfaces.srv import GetParameters
+    cli = node.create_client(GetParameters, f"{BASE_CONTROLLER}/get_parameters")
+    if cli.wait_for_service(timeout_sec=timeout):
+        fut = cli.call_async(GetParameters.Request(names=["angular.z.max_acceleration"]))
+        rclpy.spin_until_future_complete(node, fut, timeout_sec=timeout)
+        if fut.done() and fut.result() is not None and fut.result().values:
+            v = fut.result().values[0].double_value
+            if v > 0:
+                return float(v)
+    print(f"WARNING: could not read {BASE_CONTROLLER} angular.z.max_acceleration -- assuming 0.4 "
+          f"(pass --ramp-az if it was changed)")
+    return 0.4
+
+
 def parse_commands(s):
     if s in PRESETS:
         return list(PRESETS[s])
@@ -123,10 +157,18 @@ def main():
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--commands", default="tight",
                     help=f"preset ({', '.join(PRESETS)}) or 'vx,wz;vx,wz;...'. Default: tight")
-    ap.add_argument("--hold", type=float, default=dx.HOLD_S, help="s each command is held (5)")
+    ap.add_argument("--hold", default=str(dx.HOLD_S),
+                    help="s each command is held (default 5), or 'auto': the rate limiter's ramp to "
+                         "the command (|wz| / 0.4 rad/s^2: 2.5 s for 1.0 rad/s) + --steady s")
+    ap.add_argument("--ramp-az", type=float, default=None,
+                    help="rad/s^2 the base controller ramps the yaw rate at (predicted paths, --hold "
+                         "auto). Default: read angular.z.max_acceleration from the base controller "
+                         "(0.4 if that fails). The analysis checks the real ramp in cmd_vel_out")
+    ap.add_argument("--steady", type=float, default=3.0,
+                    help="--hold auto: s held after the ramp (steady turning to measure). Default 3")
     ap.add_argument("--min-vx", type=float, default=dx.MIN_VX,
                     help="slowest |vx| (m/s) allowed (0.08 = MPPI's VelocityDeadbandCritic)")
-    ap.add_argument("--min-radius", type=float, default=dx.MIN_CMD_RADIUS,
+    ap.add_argument("--min-radius", type=float, default=None,
                     help="tightest commanded |vx|/|wz| (m) allowed (0.3)")
     ap.add_argument("--min-clearance", type=float, default=dx.MIN_CLEARANCE)
     ap.add_argument("--abort-clearance", type=float, default=dx.ABORT_CLEARANCE)
@@ -144,6 +186,12 @@ def main():
     dx.MIN_CLEARANCE, dx.ABORT_CLEARANCE, dx.WIDE_YAW_GAIN = (
         args.min_clearance, args.abort_clearance, args.wide_yaw_gain)
     cmds = parse_commands(args.commands)
+    if args.min_radius is None:
+        args.min_radius = PRESET_MIN_RADIUS.get(args.commands, dx.MIN_CMD_RADIUS)
+    over = [c for c in cmds if abs(c[0]) > CTRL_MAX_VX + 1e-9 or abs(c[1]) > CTRL_MAX_WZ + 1e-9]
+    if over:
+        sys.exit(f"refused (beyond the base controller's {CTRL_MAX_VX} m/s / {CTRL_MAX_WZ} rad/s, it "
+                 f"would clip them): {over}")
     bad = [c for c in cmds if abs(c[0]) < args.min_vx - 1e-9 or abs(c[0]) < args.min_radius * abs(c[1]) - 1e-9]
     if bad:
         sys.exit(f"refused (slower than {args.min_vx} m/s or tighter than {args.min_radius} m "
@@ -157,6 +205,16 @@ def main():
 
     rclpy.init()
     node = TestNode(args.pose_topic)
+    ramp_az = args.ramp_az if args.ramp_az is not None else read_ramp_az(node)
+    # every predicted profile (dynamics_explorer.applied_profile) and the settle use this ramp
+    import nav2_stack.escape as escmod
+    dx.RAMP_AZ = escmod.RAMP_AZ = ramp_az
+    print(f"angular ramp {ramp_az:.3f} rad/s^2 ({'--ramp-az' if args.ramp_az is not None else 'base controller'}): "
+          f"{1.0 / ramp_az:.1f} s to 1.0 rad/s")
+    if args.hold == "auto":
+        holds = [max(abs(v) / dx.RAMP_AX, abs(w) / dx.RAMP_AZ) + args.steady for v, w in cmds]
+    else:
+        holds = [float(args.hold)] * len(cmds)
     esc = Escaper(node, node.pose, default_planner_id())
     pose = fresh_pose(node)
     if pose is None:
@@ -182,14 +240,15 @@ def main():
         sys.exit("the rover is in or off the map's obstacles (clearance 0) -- drive it into the open first")
     esc._load_costmap = lambda *a, **k: True
     X = dx.DynamicsExplorer(node, esc, args.out, parsed["fmean"], parsed["fstd"], select="random",
-                            hold_s=args.hold, history=parsed["nn_history_steps"], min_radius=0.0, min_vx=0.0,
+                            hold_s=max(holds), history=parsed["nn_history_steps"], min_radius=0.0, min_vx=0.0,
                             log=print)
     X.cands = [(float(v), float(w)) for v, w in cmds]
-    X.profiles = [dx.applied_profile(v, w, args.hold) for v, w in X.cands]
+    X.profiles = [dx.applied_profile(v, w, h) for (v, w), h in zip(X.cands, holds)]
     if args.model is not None:
         X.set_model(args.model)
     names = ROLLOUT_NAMES[:3] + (["nn"] if X.nn is not None else [])
-    print(f"{len(cmds)} commands, held {args.hold:g} s; allowed if {' + '.join(names)} keep >= "
+    print(f"{len(cmds)} commands, held {min(holds):.1f}-{max(holds):.1f} s (min radius "
+          f"{args.min_radius:g} m); allowed if {' + '.join(names)} keep >= "
           f"{dx.MIN_CLEARANCE} m (wide turn: {dx.WIDE_YAW_GAIN}x yaw rate); cancelled below "
           f"{dx.ABORT_CLEARANCE} m")
     bag = None
@@ -242,7 +301,8 @@ def main():
             vx, wz = cmds[k]
             note = "" if k == pending[0] else f" (instead of {cmds[pending[0]]}, not allowed here)"
             print(f"\n[{len(cmds) - len(pending) + 1}/{len(cmds)}] vx {vx:+.2f} m/s, wz {wz:+.2f} rad/s "
-                  f"(commanded radius {abs(vx / wz) if wz else math.inf:.2f} m){note}; predicted "
+                  f"(commanded radius {abs(vx / wz) if wz else math.inf:.2f} m), held {holds[k]:.1f} s"
+                  f"{note}; predicted "
                   "clearance " + ", ".join(f"{nm} {c:.2f}" for nm, c in zip(names, clr[k])) + " m")
             if not args.auto:
                 a = input("Enter = drive, s = skip, q = quit: ").strip().lower()
@@ -257,6 +317,7 @@ def main():
                     print("the rover moved -- checking again")
                     continue
             t0 = time.time()
+            X.hold_s = holds[k]
             outcome, min_clr, held = X.drive(k)
             t1 = time.time()
             p1 = node.pose()
@@ -273,7 +334,7 @@ def main():
                 row[f"pred_clr_{nm}"] = f"{c:.3f}"
             wr.writerow(row)
             fcsv.flush()
-            preds[idx] = {"vx": vx, "wz": wz, "pose0": pose, "t_start": t0, "names": names,
+            preds[idx] = {"vx": vx, "wz": wz, "pose0": pose, "t_start": t0, "names": names, "ramp_az": ramp_az,
                           "dt": dx.DT, "profile": X.profiles[k],
                           "paths": np.stack([np.stack([x[k], y[k], th[k]], 1) for x, y, th in paths])}
             pickle.dump(preds, open(pred_path, "wb"))

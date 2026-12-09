@@ -46,6 +46,15 @@ Safety rules (same as the trial modes):
    .../from_scratch_weights/mlp128_trialNN.pt` (or `mlp128_terrain_trialNN.pt`, `slip_gp_trialNN.pt`)
    to also require a trained model to agree;
    `--hold 5`; `--auto` (no questions). Re-running with the same `--out` appends.
+
+   **Faster / tighter turns (12/09, `--commands boost --hold auto`)**: 0.2 / 0.25 / 0.3 m/s at
+   0.63 / 0.8 / 1.0 rad/s, both directions, then reverse at 0.3 m/s (22 commands; beyond MPPI's
+   0.2 m/s / 0.63 rad/s, up to the base controller's 0.3 m/s / 1.0 rad/s -- faster is refused).
+   Its tightest command is 0.2 m commanded radius (`--min-radius` defaults to 0.2 for this preset):
+   the inner wheels still roll forward. `--hold auto` holds each command for the rate limiter's ramp
+   (angular 0.4 rad/s^2 since 12/09: 1.6 s to 0.63, 2.5 s to 1.0 rad/s; 0.21 before) + `--steady` 3 s, i.e. ~4.6-5.5 s and up
+   to ~2.2 m of driving: expect to reposition the rover often. Don't use `--model` with it (the
+   models never saw these speeds).
 4. Analyse with the system python (`/usr/bin/python3`: the cuda_end venv has no matplotlib), ROS sourced:
    ```bash
    /usr/bin/python3 scripts/dyn_test/analyze_dyn_test.py ~/AL_scripts/dyn_test_MM_DD_HHMM
