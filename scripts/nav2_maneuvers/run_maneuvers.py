@@ -10,17 +10,25 @@ Fixed maneuvers from two start poses (left- and right-hand versions), driven by 
   C  tight + replan only when needed (navigate_replan_on_need.xml: goal changed, path blocked or
                   older than 5 s)
   D  C + MPPI models the Pi's rate limiter (rate_limiter_enabled, 0.5 m/s^2 / 0.4 rad/s^2)
+  E  D with 0.6 m planner radii (arc_hold 0.45)                                   (round 2)
+  F  E but replanning at 1 Hz                                                     (round 2)
+Round 2 (defaults): A-D x uturn / turn90 / lane x 2 sides x 1 repeat, and A-F x uturn_t / turn90_t
+(0.6 m arcs) x 2 sides x 2 repeats = 24 + 48 = 72 runs.
 
 12/09 turn tests: real radius ~0.9 m at 0.2 m/s / 0.63 rad/s, 0.4-0.55 m at 1.0 rad/s; vx 0.2 with wz
 1.0 stays within the motor limit (vx + 0.17 |wz| <= ~0.43 m/s). For every configuration the goal
-heading is planned for (GridBasedCustom ignore_goal_heading false; goal reached within 0.25 m, the
-heading error is measured) -- all of
-it is reset to nav2_param2.yaml's values at the end (also on Ctrl-C / errors).
+heading is planned for (GridBasedCustom ignore_goal_heading false) -- reset to nav2_param2.yaml's
+value at the end (also on Ctrl-C / errors). The goal checker stays as live (position only, 0.5 m).
 
-Maneuvers (start -> goal relative to the start pose, mirrored for the right-hand side):
-  uturn  0.6 m ahead, 1.6 m to the side, facing back (one 0.8 m radius half circle)
-  turn90 0.8 m ahead, 0.8 m to the side, +90 deg (a 0.8 m radius quarter circle)
-  lane   1.6 m ahead, 1.0 m to the side, same heading (two ~0.9 m radius arcs)
+Maneuvers, relative to the rover's ACTUAL pose after repositioning (round 2; round 1 used the fixed
+start poses, and the rover often started off by 20-60 deg or up to 2 m), mirrored for the right-hand
+side; the goal is EXIT_LEG (0.6 m) further along the final heading, so reaching it within the
+tolerance means the turn was completed:
+  uturn  turn ends 0.6 m ahead, 1.6 m to the side, facing back (one 0.8 m radius half circle)
+  turn90 turn ends 0.8 m ahead, 0.8 m to the side, +90 deg (a 0.8 m radius quarter circle)
+  lane   turn ends 1.6 m ahead, 1.0 m to the side, same heading (two ~0.9 m radius arcs)
+Every point of the nominal maneuver must have >= PATH_CLEARANCE to the map's walls from where the
+rover actually is, else it is repositioned again.
 
 Between runs Nav2 drives the rover back to the start pose with configuration B (not measured).
 Each run: a bag (trial topics) in OUT/runs/, a row in OUT/runs.csv. Safety: the trials' safety
@@ -60,26 +68,74 @@ CONFIGS = {
               plan=TIGHT_PLAN),
     "D": dict(bt="navigate_replan_on_need.xml", ctrl={"FollowPath.wz_max": 1.0, "FollowPath.wz_std": 0.45,
                                                      "FollowPath.rate_limiter_enabled": True}, plan=TIGHT_PLAN),
+    # round 2: D with 0.6 m planner radii (round 1: D followed 0.8 m plans within 3 cm median / 6 cm 90 %;
+    # open loop the rover turns 0.4-0.55 m at 1.0 rad/s)
+    "E": dict(bt="navigate_replan_on_need.xml", ctrl={"FollowPath.wz_max": 1.0, "FollowPath.wz_std": 0.45,
+                                                     "FollowPath.rate_limiter_enabled": True},
+              plan={"minimum_turning_radius": 0.6, "arc_min_radius": 0.6, "arc_hold_min_radius": 0.45}),
+    # E, but replanning at 1 Hz: E vs F = does replanning only when needed help on tight turns (as B vs C
+    # at 0.8 m without the rate-limiter model)
+    "F": dict(bt="navigate_recovery.xml", ctrl={"FollowPath.wz_max": 1.0, "FollowPath.wz_std": 0.45,
+                                               "FollowPath.rate_limiter_enabled": True},
+              plan={"minimum_turning_radius": 0.6, "arc_min_radius": 0.6, "arc_hold_min_radius": 0.45}),
 }
 # set for every configuration during the session (the goal heading counts)
 # (the goal checker is position-only, PositionGoalChecker: the heading is planned for and measured, not checked)
-SESSION_CTRL = {"goal_checker.xy_goal_tolerance": 0.25}
+SESSION_CTRL = {}       # round 1: xy_goal_tolerance 0.25 -> stalls 0.35-0.47 m short; round 2: live 0.5
 SESSION_PLAN = {"ignore_goal_heading": False}
 # start poses (world frame) for left / right-hand maneuvers; checked against the map at startup
-STARTS = {"L": (-1.5, -0.3, 0.0), "R": (-1.5, 0.7, 0.0)}
-MANEUVERS = {"uturn": (0.6, 1.6, math.pi), "turn90": (0.8, 0.8, math.pi / 2), "lane": (1.6, 1.0, 0.0)}
-MIN_CLEARANCE = 1.0      # m, rover centre to the nearest occupied map cell (start and goal poses)
+# (round 2: chosen so all three maneuvers fit with PATH_CLEARANCE for any arrival heading within
+# +-55 deg -- the rover arrives at the start 20-60 deg off; round 1: (-1.5, -0.3, 0) / (-1.5, 0.7, 0))
+STARTS = {"L": (-1.1, 0.8, -math.pi / 2), "R": (0.2, 0.9, math.radians(-75.0))}
+MANEUVERS = {"uturn": (0.6, 1.6, math.pi), "turn90": (0.8, 0.8, math.pi / 2), "lane": (1.6, 1.0, 0.0),
+             # tight variants (0.6 m radius arcs), run under TIGHT_CONFIGS only
+             "uturn_t": (0.5, 1.2, math.pi), "turn90_t": (0.6, 0.6, math.pi / 2)}
+NORMAL_MANEUVERS = "uturn,turn90,lane"
+TIGHT_MANEUVERS = "uturn_t,turn90_t"
+MIN_CLEARANCE = 1.0      # m, rover centre to the nearest occupied map cell (the fixed start poses)
+PATH_CLEARANCE = 0.9     # m, every point of the nominal maneuver from the actual start pose
+EXIT_LEG = 0.6           # m driven straight on the final heading after the turn (part of the goal)
+REPOSITION_TRIES = 3
 RUN_TIMEOUT = 90.0       # s per maneuver
 NO_PROGRESS_S = 25.0     # s without getting 0.1 m closer to the goal: cancelled
 
 
-def goal_of(side, man):
-    x0, y0, th0 = STARTS[side]
+def nominal_path(man):
+    """(fwd, lat) points of the nominal left-hand maneuver from (0, 0) heading +fwd, incl. the exit leg."""
     fwd, lat, dth = MANEUVERS[man]
-    s = 1.0 if side == "L" else -1.0
-    lat, dth = s * lat, s * dth
-    return (x0 + fwd * math.cos(th0) - lat * math.sin(th0), y0 + fwd * math.sin(th0) + lat * math.cos(th0),
-            math.atan2(math.sin(th0 + dth), math.cos(th0 + dth)))
+    kind = man.split("_")[0]
+    pts = []
+    if kind == "uturn":            # straight to fwd, then a half circle of radius lat / 2
+        R = lat / 2
+        pts += [(fwd * k / 3, 0.0) for k in range(3)]
+        pts += [(fwd + R * math.sin(a), R - R * math.cos(a)) for a in [i * math.pi / 8 for i in range(9)]]
+    elif kind == "turn90":         # a quarter circle of radius fwd (= lat)
+        pts += [(fwd * math.sin(a), lat - lat * math.cos(a)) for a in [i * math.pi / 8 for i in range(5)]]
+    else:                          # lane change
+        pts += [(fwd * k / 8, lat * (1 - math.cos(math.pi * k / 8)) / 2) for k in range(9)]
+    pts += [(fwd + EXIT_LEG * k / 3 * math.cos(dth), lat + EXIT_LEG * k / 3 * math.sin(dth)) for k in range(1, 4)]
+    return pts
+
+
+def to_world(pose, side, fl):
+    x0, y0, th0 = pose
+    f, l = fl[0], (fl[1] if side == "L" else -fl[1])
+    return x0 + f * math.cos(th0) - l * math.sin(th0), y0 + f * math.sin(th0) + l * math.cos(th0)
+
+
+def goal_of(side, man, pose=None):
+    """Goal pose: the end of the exit leg, relative to pose (default: the fixed start pose)."""
+    pose = STARTS[side] if pose is None else pose
+    fwd, lat, dth = MANEUVERS[man]
+    end = (fwd + EXIT_LEG * math.cos(dth), lat + EXIT_LEG * math.sin(dth))
+    x, y = to_world(pose, side, end)
+    th = pose[2] + (dth if side == "L" else -dth)
+    return x, y, math.atan2(math.sin(th), math.cos(th))
+
+
+def fits(pose, side, man):
+    pts = [to_world(pose, side, fl) for fl in nominal_path(man)]
+    return min(map_clearance(pts)) >= PATH_CLEARANCE
 
 
 def pose_msg(nav, x, y, yaw):
@@ -133,6 +189,30 @@ def bt_file(name, out):
     return str(dst)
 
 
+def wait_navigator_active(node, timeout=180.0):
+    """bt_navigator accepts goals only once active (its action server exists earlier); polls its
+    lifecycle state with a timeout (BasicNavigator's own wait has none)."""
+    from lifecycle_msgs.srv import GetState
+    cli = node.create_client(GetState, "/bt_navigator/get_state")
+    t_end = time.monotonic() + timeout
+    while time.monotonic() < t_end:
+        if cli.wait_for_service(timeout_sec=2.0):
+            fut = cli.call_async(GetState.Request())
+            rclpy.spin_until_future_complete(node, fut, timeout_sec=5.0)
+            if fut.done() and fut.result() is not None and fut.result().current_state.label == "active":
+                return True
+        time.sleep(2.0)
+    return False
+
+
+def ask(prompt):
+    """input(), with no terminal (EOF) counting as q."""
+    try:
+        return input(prompt).strip()
+    except EOFError:
+        return "q"
+
+
 def drive(nav, node, goal, bt, timeout):
     """NavigateToPose to goal (x, y, yaw); returns (outcome, seconds)."""
     t0 = time.monotonic()
@@ -175,21 +255,29 @@ def main():
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--model", type=Path, default=None,
                     help="TorchScript dynamics model deployed for the whole session (default: whatever runs)")
-    ap.add_argument("--configs", default="ABCD")
-    ap.add_argument("--maneuvers", default=",".join(MANEUVERS))
-    ap.add_argument("--repeats", type=int, default=2, help="per configuration, maneuver and side")
+    ap.add_argument("--configs", default="ABCD", help="configurations driving --maneuvers")
+    ap.add_argument("--maneuvers", default=NORMAL_MANEUVERS, help="driven under every --configs")
+    ap.add_argument("--configs-tight", default="ABCDEF", help="configurations driving --tight-maneuvers")
+    ap.add_argument("--tight-maneuvers", default=TIGHT_MANEUVERS)
+    ap.add_argument("--repeats", type=int, default=1, help="--maneuvers: per configuration, maneuver and side")
+    ap.add_argument("--repeats-tight", type=int, default=2, help="--tight-maneuvers: per configuration, maneuver and side")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     out = a.out.expanduser()
     (out / "runs").mkdir(parents=True, exist_ok=True)
 
-    poses = [STARTS[s][:2] for s in STARTS] + [goal_of(s, m)[:2] for s in STARTS for m in a.maneuvers.split(",")]
-    clr = map_clearance(poses)
-    if min(clr) < MIN_CLEARANCE:
-        sys.exit(f"start / goal poses too close to the map's walls: {list(zip(poses, clr))}")
-
-    runs = [(c, m, s, r) for c in a.configs for m in a.maneuvers.split(",") for s in STARTS
+    runs = [(c, m, s, r) for c in a.configs for m in a.maneuvers.split(",") if m for s in STARTS
             for r in range(1, a.repeats + 1)]
+    runs += [(c, m, s, r) for c in a.configs_tight for m in a.tight_maneuvers.split(",") if m for s in STARTS
+             for r in range(1, a.repeats_tight + 1)]
+    unknown = {r[0] for r in runs} - set(CONFIGS) | {r[1] for r in runs} - set(MANEUVERS)
+    if unknown:
+        sys.exit(f"unknown configurations / maneuvers: {unknown}")
+    if min(map_clearance([STARTS[s][:2] for s in STARTS])) < MIN_CLEARANCE:
+        sys.exit("a start pose is too close to the map's walls")
+    bad = [(s, m) for s in STARTS for m in {r[1] for r in runs} if not fits(STARTS[s], s, m)]
+    if bad:
+        sys.exit(f"maneuvers that don't fit from their nominal start pose: {bad}")
     random.Random(a.seed).shuffle(runs)
     csv_path = out / "runs.csv"
     done = set()
@@ -202,14 +290,17 @@ def main():
     nav = BasicNavigator(node_name="maneuver_navigator")
     if not nav.nav_to_pose_client.wait_for_server(timeout_sec=120.0):
         sys.exit("NavigateToPose not available -- is nav2.launch.py running?")
+    if not wait_navigator_active(node):
+        sys.exit("bt_navigator did not become active within 3 min -- check nav2.launch.py")
     base_ctrl, base_plan = defaults()
     bts = {c["bt"]: bt_file(c["bt"], out) for c in CONFIGS.values()}
     watchdog = subprocess.Popen(["ros2", "run", "nav2_stack", "safety_watchdog", "--ros-args",
                                  "-p", "opti_topic:=/rover/pose", "-p", "use_sim_time:=false"],
                                 stdin=subprocess.DEVNULL, stdout=open(out / "safety_watchdog.log", "a"),
-                                stderr=subprocess.STDOUT)
+                                stderr=subprocess.STDOUT, start_new_session=True)
     fcsv = open(csv_path, "a", newline="")
-    wr = csv.DictWriter(fcsv, ["idx", "config", "maneuver", "side", "repeat", "outcome", "seconds", "goal_x",
+    wr = csv.DictWriter(fcsv, ["idx", "config", "maneuver", "side", "repeat", "outcome", "seconds",
+                               "start_x", "start_y", "start_yaw", "goal_x",
                                "goal_y", "goal_yaw", "end_x", "end_y", "end_yaw", "pos_err", "yaw_err_deg",
                                "t_start", "t_end", "bag", "model"])
     if not done:
@@ -224,26 +315,46 @@ def main():
               + "; ".join(f"{k}: {v}" for k, v in CONFIGS.items() if k in a.configs), flush=True)
         for n, (cfg, man, side, rep) in enumerate(runs, 1):
             idx = len(done) + n
-            goal = goal_of(side, man)
             label = f"{idx:02d}_{cfg}_{man}_{side}{rep}"
-            print(f"\n[{n}/{len(runs)}] {label}: start {STARTS[side]}, goal ({goal[0]:.2f}, {goal[1]:.2f}, "
-                  f"{math.degrees(goal[2]):.0f} deg)", flush=True)
+            print(f"\n[{n}/{len(runs)}] {label}: start near {STARTS[side]}", flush=True)
             # 1. live pose sane
             rclpy.spin_once(node, timeout_sec=0.5)
             prob = bc.live_pose_problem(node.att, time.monotonic() - node.pose_stamp if node.pose_stamp else None)
-            if prob and input(f"  {prob} -- Enter = continue anyway, q = quit: ").strip() == "q":
+            if prob and ask(f"  {prob} -- Enter = continue anyway, q = quit: ") == "q":
                 break
             # 2. back to the start pose (not measured), with B's tighter turns: quicker in the small area
             apply(node, base_ctrl, base_plan)
             apply(node, SESSION_CTRL, SESSION_PLAN)
             apply(node, CONFIGS["B"]["ctrl"], CONFIGS["B"]["plan"])
-            outc, _ = drive(nav, node, STARTS[side], "", RUN_TIMEOUT)
-            if outc == "safety_stop":
-                sys.exit("safety_stop while repositioning -- ending the session")
-            if outc != "reached":
-                if input(f"  could not drive to the start ({outc}): put the rover at {STARTS[side]} with the "
-                         f"joystick, then Enter (q = quit): ").strip() == "q":
+            start = None
+            other = "R" if side == "L" else "L"
+            for k in range(REPOSITION_TRIES):
+                if k > 0:      # a fresh approach: via the other start (the same goal would count as reached)
+                    outc, _ = drive(nav, node, STARTS[other], "", RUN_TIMEOUT)
+                    if outc == "safety_stop":
+                        sys.exit("safety_stop while repositioning -- ending the session")
+                outc, _ = drive(nav, node, STARTS[side], "", RUN_TIMEOUT)
+                if outc == "safety_stop":
+                    sys.exit("safety_stop while repositioning -- ending the session")
+                rclpy.spin_once(node, timeout_sec=0.2)
+                p0 = node.pose()
+                if p0 is not None and fits(p0, side, man):
+                    start = p0
                     break
+                print(f"  repositioning: {outc}, the {man} does not fit from here -- again", flush=True)
+            if start is None:
+                if ask(f"  put the rover near ({STARTS[side][0]:.1f}, {STARTS[side][1]:.1f}) facing "
+                       f"{math.degrees(STARTS[side][2]):.0f} deg with the joystick, then Enter "
+                       f"(q = quit): ") == "q":
+                    break
+                rclpy.spin_once(node, timeout_sec=0.2)
+                start = node.pose()
+                if start is None or not fits(start, side, man):
+                    print("  still does not fit -- skipping this run", flush=True)
+                    continue
+            goal = goal_of(side, man, start)
+            print(f"  from ({start[0]:.2f}, {start[1]:.2f}, {math.degrees(start[2]):.0f} deg) to ({goal[0]:.2f}, "
+                  f"{goal[1]:.2f}, {math.degrees(goal[2]):.0f} deg)", flush=True)
             # 3. this run's configuration, record, drive
             apply(node, CONFIGS[cfg]["ctrl"], CONFIGS[cfg]["plan"])
             bag_path = out / "runs" / label
@@ -262,6 +373,7 @@ def main():
                 bag.kill()
             p = node.pose()
             row = dict(idx=idx, config=cfg, maneuver=man, side=side, repeat=rep, outcome=outc, seconds=f"{secs:.1f}",
+                       start_x=f"{start[0]:.3f}", start_y=f"{start[1]:.3f}", start_yaw=f"{start[2]:.3f}",
                        goal_x=f"{goal[0]:.3f}", goal_y=f"{goal[1]:.3f}", goal_yaw=f"{goal[2]:.3f}",
                        t_start=f"{t0:.3f}", t_end=f"{time.time():.3f}", bag=bag_path.name,
                        model=str(a.model) if a.model else "")
@@ -286,7 +398,17 @@ def main():
         except Exception as e:
             print(f"WARNING: could not restore the parameters ({e}) -- restart nav2.launch.py", flush=True)
         fcsv.close()
-        watchdog.send_signal(signal.SIGINT)
+        # the whole process group: `ros2 run` alone passes SIGINT on unreliably (12/09 round 1 left the
+        # watchdog itself running)
+        import os
+        try:
+            os.killpg(watchdog.pid, signal.SIGINT)
+            watchdog.wait(timeout=10)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            try:
+                os.killpg(watchdog.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         nav.destroy_node()
         node.destroy_node()
         rclpy.shutdown()
