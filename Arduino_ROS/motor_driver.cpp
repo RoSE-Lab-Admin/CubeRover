@@ -8,6 +8,7 @@ int32_t  noise_floor_percent = 2;
 uint32_t opposite_dir_threshold_ms = 500;
 int32_t  max_velocity_percent = 75;
 
+
 // pointers to store reference to roboclaws on init
 extern RoboClaw *ROBOCLAW_1;
 extern RoboClaw *ROBOCLAW_2;
@@ -24,6 +25,12 @@ MotorTimer FR_timer;
 MotorTimer BL_timer;
 MotorTimer BR_timer;
 
+// motor timers to determine if the maximum velocity setpoint is above threshold for long period of time
+MotorTimer FL_max_vel_timer;
+MotorTimer FR_max_vel_timer;
+MotorTimer BL_max_vel_timer;
+MotorTimer BR_max_vel_timer;
+
 // At the top of your file
 const char* FL_name = "front left";
 const char* BL_name = "back left";
@@ -37,6 +44,8 @@ static String _current_error_message;
 static uint32_t _blink_interval = 500;
 static uint32_t _last_blink_time = 0;
 static bool _led_state = false;
+
+static uint32_t _telem_slowcheck_counter = 0;
 
 
 // start custom function implementations
@@ -117,10 +126,10 @@ String get_telemetry() {
   int32_t BL_speed = (int32_t) speed3;
   int32_t BR_speed = (int32_t) speed4;
 
-  safety_check(FL.velocity(), FL_speed, FL_timer, FL_name);
-  safety_check(BL.velocity(), BL_speed, BL_timer, BL_name);
-  safety_check(FR.velocity(), FR_speed, FR_timer, FR_name);
-  safety_check(BR.velocity(), BR_speed, BR_timer, BR_name);
+  safety_check(FL.velocity(), FL_speed, FL_timer, FL_max_vel_timer, FL_name);
+  safety_check(BL.velocity(), BL_speed, BL_timer, BL_max_vel_timer, BL_name);
+  safety_check(FR.velocity(), FR_speed, FR_timer, FR_max_vel_timer, FR_name);
+  safety_check(BR.velocity(), BR_speed, BR_timer, BR_max_vel_timer, BR_name);
 
   telemetryData[4] = FL_speed;
   telemetryData[5] = FR_speed;
@@ -143,12 +152,14 @@ String get_telemetry() {
 
 
   // Read battery voltages
-  uint16_t v1 = 0, v2 = 0;
-  for (int i = 0; i < CAPTURE_ATTEMPTS; i++) {
+  static uint16_t v1 = 0, v2 = 0;
+  if (_telem_slowcheck_counter % 10 == 0) {
+    for (int i = 0; i < CAPTURE_ATTEMPTS; i++) {
     bool v1val, v2val;
     v1 = ROBOCLAW_1->ReadMainBatteryVoltage(ADDRESS, &v1val);
     v2 = ROBOCLAW_2->ReadMainBatteryVoltage(ADDRESS, &v2val);
     if (v1val && v2val) break;
+    }
   }
   telemetryData[12] = (int32_t) v1;
   telemetryData[13] = (int32_t) v2;
@@ -182,6 +193,8 @@ String get_telemetry() {
 
   // uint32_t dur = millis() - start;
   // Serial.println(dur);
+
+  _telem_slowcheck_counter++;
 
   return telemetry;
 }
@@ -260,7 +273,7 @@ void set_safety_params(int32_t noise_floor, uint32_t opp_dir_ms, int32_t max_vel
 }
 
 
-void safety_check(int32_t setpoint, int32_t actual_vel, MotorTimer &motor_timer, const char* motor_name) {
+void safety_check(int32_t setpoint, int32_t actual_vel, MotorTimer &motor_timer, MotorTimer &motor_vel_max_timer, const char* motor_name) {
   // If the system is already faulted, don't keep triggering new faults
   if (is_system_faulted()) {
     return;
@@ -297,14 +310,19 @@ void safety_check(int32_t setpoint, int32_t actual_vel, MotorTimer &motor_timer,
 
   // Max allowable velocity threshold
   if (abs(actual_vel) > MAX_VEL_QPPS) {
-    String message = "Velocity setpoint error on ";
-    message += motor_name;
-    message += " motor!";
-
-    // Trigger the 1000ms blink loop
-    enter_error_state(MessageCode::CHECK_VELOCITY, message, 1000);
-    return;
-  }
+    motor_vel_max_timer.start();
+    if (motor_vel_max_timer.hasExpired(300)) {
+      String message = "Velocity setpoint error on ";
+      message += motor_name;
+      message += " motor!";
+      // Trigger the 1000ms blink loop
+      enter_error_state(MessageCode::CHECK_VELOCITY, message, 1000);
+      motor_vel_max_timer.reset();
+    }
+  } else {
+    motor_vel_max_timer.reset();
+  } 
+  return;
 }
 
 

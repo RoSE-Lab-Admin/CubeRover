@@ -10,6 +10,7 @@
 
 // global definitions
 #define BAUDRATE 115200
+#define ROBOCLAW_BAUDRATE 460800
 #define RC1_SERIAL Serial1
 #define RC2_SERIAL Serial3
 #define MOTOR_TIMEOUT 2000
@@ -25,8 +26,8 @@ size_t i = 0;             // index in argv variable
 bool timeout = false;     // flag to hold timeout status
 
 // Roboclaw definitions
-RoboClaw* ROBOCLAW_1 = new RoboClaw(&RC1_SERIAL, 10000);
-RoboClaw* ROBOCLAW_2 = new RoboClaw(&RC2_SERIAL, 10000);
+RoboClaw* ROBOCLAW_1 = new RoboClaw(&RC1_SERIAL, 2500);
+RoboClaw* ROBOCLAW_2 = new RoboClaw(&RC2_SERIAL, 2500);
 
 // timer to handle motor timeout if 2 seconds has passed without motor command
 elapsedMillis motor_timeout = 0;
@@ -106,8 +107,8 @@ void setup() {
   Serial.begin(BAUDRATE);
 
   // setup motor controllers
-  ROBOCLAW_1->begin(38400);
-  ROBOCLAW_2->begin(38400);
+  ROBOCLAW_1->begin(ROBOCLAW_BAUDRATE);
+  ROBOCLAW_2->begin(ROBOCLAW_BAUDRATE);
   init_motor_controllers(ROBOCLAW_1, ROBOCLAW_2);
 
   // turn on LED status light
