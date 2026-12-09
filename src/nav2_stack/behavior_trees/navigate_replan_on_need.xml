@@ -1,0 +1,70 @@
+<root BTCPP_format="4" main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <RecoveryNode number_of_retries="3" name="NavigateRecovery">
+
+      <!-- Main pipeline sequence -->
+      <PipelineSequence name="NavigateWithReplanning">
+        <!-- 12/09 test variant of navigate_recovery.xml: replan only when needed: the goal
+             changed, the path is no longer valid (blocked), or it is older than 5 s, instead
+             of every second, so the rover can follow a tight turn it lags behind without the
+             1 Hz replans restarting the maneuver from where it is. Checked at 1 Hz. -->
+        <RateController hz="1.0">
+          <ReactiveFallback name="ReplanIfNeeded">
+            <ReactiveSequence name="KeepCurrentPath">
+              <Inverter>
+                <GlobalUpdatedGoal/>
+              </Inverter>
+              <IsPathValid path="{path}"/>
+              <Inverter>
+                <PathExpiringTimer seconds="5.0" path="{path}"/>
+              </Inverter>
+            </ReactiveSequence>
+            <RecoveryNode number_of_retries="1" name="ComputePathRecovery">
+              <!-- planner_id: see navigate_recovery.xml (set at launch / by the test script) -->
+              <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+              <ClearCostmapAroundRobot name="ClearGlobalCostmap-Context"
+                          service_name="global_costmap/clear_around_global_costmap"
+                          reset_distance="1.5"/>
+            </RecoveryNode>
+          </ReactiveFallback>
+        </RateController>
+
+        <RecoveryNode number_of_retries="1" name="FollowPathRecovery">
+          <FollowPath path="{path}" controller_id="FollowPath"/>
+          <ClearCostmapAroundRobot name="ClearLocalCostmap-Context"
+                      service_name="local_costmap/clear_around_local_costmap"
+                      reset_distance="1.0"/>
+        </RecoveryNode>
+
+      </PipelineSequence>
+
+      <!-- Recovery behaviors -->
+      <ReactiveFallback name="RecoveryFallback">
+        <GoalUpdated/>
+        <RoundRobin name="RecoveryActions">
+          <!-- First try, clear costmap and retry -->
+          <Sequence name="ClearingRecovery">
+            <ClearCostmapAroundRobot name="ClearLocalCostmap-Recovery"
+                                service_name="local_costmap/clear_around_local_costmap"
+                                reset_distance="1.0"/>
+            <ClearCostmapAroundRobot name="ClearGlobalCostmap-Recovery"
+                                service_name="global_costmap/clear_around_global_costmap"
+                                reset_distance="2.0"/>
+            <Wait wait_duration="2"/>
+          </Sequence>
+          <!-- Next try, back up -->
+          <Sequence name="BackupRecovery">
+            <BackUp backup_dist="0.10" backup_speed="-0.10"/>
+            <Wait wait_duration="2"/>
+          </Sequence>
+          <!-- Next try, spin -->
+          <!-- <Sequence name="SpinRecovery">
+            <Spin spin_dist="0.262"/>
+            <Wait wait_duration="2"/>
+          </Sequence> -->
+        </RoundRobin>
+      </ReactiveFallback>
+
+    </RecoveryNode>
+  </BehaviorTree>
+</root>
