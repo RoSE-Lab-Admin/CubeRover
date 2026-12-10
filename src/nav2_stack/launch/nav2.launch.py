@@ -37,7 +37,9 @@ def launch_setup(context):
     bt_xml = PathJoinSubstitution([
         FindPackageShare('nav2_stack'),
         'behavior_trees',
-        'navigate_recovery.xml'
+        # 12/09 maneuver tests: replan only when needed (goal changed, path blocked or > 5 s old),
+        # with MPPI's rate_limiter_enabled -- was navigate_recovery.xml (replan at 1 Hz)
+        'navigate_replan_on_need.xml'
     ])
 
     nav2_config = PathJoinSubstitution([
