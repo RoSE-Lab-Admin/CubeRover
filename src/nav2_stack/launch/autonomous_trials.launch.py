@@ -98,6 +98,8 @@ def launch_setup(context):
             '--dyn-hold-s', LaunchConfiguration('dyn_hold_s'),
             '--dyn-min-radius', LaunchConfiguration('dyn_min_radius'),
             '--bag-check', LaunchConfiguration('bag_check'),
+            '--terrain-model', LaunchConfiguration('terrain_model'),
+            '--terrain-hparams', LaunchConfiguration('terrain_hparams'),
             '--spiral-drive', LaunchConfiguration('spiral_drive'),
             '--spiral-radius', LaunchConfiguration('spiral_radius'),
             '--spiral-centre-x', LaunchConfiguration('spiral_centre_x'),
@@ -204,6 +206,13 @@ def generate_launch_description():
                               description='waypoint_mode gp_dyn: dynamics trajectories per gp trial'),
         DeclareLaunchArgument('dyn_block_size', default_value='6',
                               description='waypoint_mode dyn: dynamics trajectories per trial / bag'),
+        DeclareLaunchArgument('terrain_model', default_value='',
+                              description='fixed terrain NN (TorchScript) for the whole run; its '
+                                          'ground map starts flat and is rebuilt after every bag '
+                                          'from this run only (terrain_map.py). Empty = off'),
+        DeclareLaunchArgument('terrain_hparams', default_value='',
+                              description='terrain_model: the map GP hyperparameters JSON '
+                                          '(terrain_map.py hparams)'),
         DeclareLaunchArgument('bag_check', default_value='true',
                               description='OptiTrack sanity check of the live pose before each '
                                           'trial and of every finished bag; pauses for the operator '

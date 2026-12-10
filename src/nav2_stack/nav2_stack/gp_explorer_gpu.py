@@ -381,7 +381,7 @@ def pixel_to_world(col: int, row: int, H: int):
 # When nothing fits at --min-dist (e.g. the rover is in the middle of the
 # arena, where no free point is 2.5 m away), retry with these shorter
 # distances before giving up -- only the ones below --min-dist are used.
-MIN_DIST_FALLBACKS = (2.0, 1.5)
+MIN_DIST_FALLBACKS = (0.75,)   # 12/10: was (2.0, 1.5) with --min-dist 2.5
 
 
 def sample_candidates(free_mask: np.ndarray, current_xy: np.ndarray,
@@ -395,11 +395,9 @@ def sample_candidates(free_mask: np.ndarray, current_xy: np.ndarray,
             wx, wy = pixel_to_world(cols[i], rows[i], H)
             if np.hypot(wx - current_xy[0], wy - current_xy[1]) < dist:
                 continue
-            direction  = np.arctan2(wy - current_xy[1], wx - current_xy[0])
-            angle_diff = abs(np.arctan2(np.sin(direction - current_yaw),
-                                        np.cos(direction - current_yaw)))
-            if np.deg2rad(60) < angle_diff < np.deg2rad(120):
-                continue
+            # 12/10: no heading filter any more (goals 60-120 deg to either side were dropped);
+            # with 0.7 m planner turns they are reachable, and the score divides by the planned
+            # path length anyway
             out.append([wx, wy])
             if len(out) == n:
                 break
@@ -523,10 +521,13 @@ def main():
                         type=Path, help='Path to map.pgm')
     parser.add_argument('--n-samples',     default=500,  type=int,
                         help='Number of candidate goals to evaluate')
-    parser.add_argument('--min-dist',      default=2.5,  type=float,
-                        help='Minimum distance from current pose to any candidate (m)')
-    parser.add_argument('--min-clearance', default=1.0,  type=float,
-                        help='Minimum clearance from obstacles (m); >= inflation_radius')
+    parser.add_argument('--min-dist',      default=1.0,  type=float,
+                        help='Minimum distance from current pose to any candidate (m); 12/10: '
+                             'was 2.5')
+    parser.add_argument('--min-clearance', default=INFLATION, type=float,
+                        help='Minimum clearance from obstacles (m); >= inflation_radius. 12/10: '
+                             'INFLATION (0.75, = lawnmower lanes and the gp_uncertainty evaluation '
+                             'grid), was 1.0')
     parser.add_argument('--name',          required=True, type=str,
                         help='Run name — saved as <bag-dir>/<name>_path.csv')
     parser.add_argument('--n-iter',        default=100,  type=int,
@@ -568,11 +569,17 @@ def main():
     current_xy = np.array([cx, cy])
 
     sample_mask = build_free_mask(args.map, args.min_clearance)
-    ref_mask    = build_free_mask(args.map, INFLATION)
     candidates  = sample_candidates(sample_mask, current_xy, cyaw,
                                     args.n_samples, args.min_dist)
-    X_ref = reference_grid(ref_mask, N_REF_POINTS)
-    print(f'  {len(candidates)} candidates, {len(X_ref)} reference points')
+    # 12/10: the ALC reference points are gp_uncertainty's evaluation grid (the coverage metric
+    # the runs are compared on), the same every call -- was N_REF_POINTS random free cells
+    # (ref_mask), re-drawn every call
+    try:
+        import gp_uncertainty as gpu_eval
+    except ImportError:
+        from nav2_stack import gp_uncertainty as gpu_eval
+    X_ref = gpu_eval.evaluation_grid(args.map)
+    print(f'  {len(candidates)} candidates, {len(X_ref)} reference points (evaluation grid)')
 
     # ── 3. Collect all Nav2 paths (ALC deferred to batch GPU step) ────────────
     print('\n[3/5] Planning paths via Nav2 …')

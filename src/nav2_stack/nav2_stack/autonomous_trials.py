@@ -995,6 +995,53 @@ def run_gp_uncertainty(script: Path, bag_dir: Path, bag_name: str):
         log(f"WARNING: gp_uncertainty.py failed for {bag_name}: {e}")
 
 
+TERRAIN_MAP_TIMEOUT = 300.0   # s, one terrain_map.py refresh (CPU)
+
+
+def deploy_terrain_map(node: PoseWatcher, tm_cfg: dict, bag_dir: Path, label: str, first: bool = False):
+    """--terrain-model: the fixed terrain NN with its ground map rebuilt from this run's finished
+    bags only (terrain_map.py; flat before any bag), written to bag_dir/terrain_maps/LABEL.pt and
+    deployed (controller reload). Same for every waypoint mode, so GP exploration and lawnmower
+    runs learn the surface from scratch alike. Never fatal: on a failure the previous map stays."""
+    out = bag_dir / "terrain_maps" / f"{label}.pt"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    has_bags = any(p.is_dir() and (p / "metadata.yaml").exists() for p in bag_dir.iterdir())
+    cmd = [sys.executable, "-m", "nav2_stack.terrain_map"]
+    cmd += (["refresh", "--model", str(tm_cfg["model"]), "--hparams", str(tm_cfg["hparams"]),
+             "--bag-dir", str(bag_dir), "--out", str(out)] if has_bags
+            else ["flat", "--model", str(tm_cfg["model"]), "--out", str(out)])
+    t0 = time.monotonic()
+    status = "ok"
+    try:
+        result = subprocess.run(cmd, timeout=TERRAIN_MAP_TIMEOUT, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True,
+                                env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})   # CPU: GPU is MPPI's
+        lines = result.stdout.strip().splitlines()
+        line = next((l for l in lines if " -> " in l), lines[-1] if lines else "")
+        if result.returncode != 0 or not out.exists():
+            status = f"failed (exit {result.returncode})"
+            log(f"WARNING: terrain map after {label} failed (exit {result.returncode}): {line} -- "
+                f"keeping the deployed map")
+        else:
+            log(f"terrain map after {label}: {line}")
+    except Exception as e:
+        status = f"failed ({e})"
+        log(f"WARNING: terrain map after {label} failed: {e} -- keeping the deployed map")
+    secs = time.monotonic() - t0
+    if status == "ok":
+        push_model_path(node, out)
+        if first:
+            push_dynamics_mode(node, "neural_network")
+        reload_controller(node)
+    path = bag_dir / "terrain_maps.csv"
+    new = not path.exists()
+    with open(path, "a") as f:
+        if new:
+            f.write("after,model,seconds,status\n")
+        f.write(f"{label},{out if status == 'ok' else ''},{secs:.1f},{status}\n")
+    return status == "ok"
+
+
 DYN_REPOSITION_ATTEMPTS = 3   # waypoint_mode dyn: drives to an open spot before giving up a block
 
 
@@ -1147,6 +1194,15 @@ def main():
                         help="waypoint-mode gp_dyn / dyn: tightest commanded turn |vx| / |wz| (m) a "
                              "dynamics trajectory may use (the kinematics radius; the real rover "
                              "turns ~4x wider); turns on the spot are never used. Default: 0.3")
+    parser.add_argument("--terrain-model", default="", type=str,
+                        help="A fixed terrain NN (TorchScript, e.g. train_fixed_terrain.py's) driven the "
+                             "whole run without retraining; its ground map starts FLAT and is rebuilt "
+                             "after every finished bag from this run's bags only (terrain_map.py, "
+                             "bag_dir/terrain_maps/). Not with retrain_dynamics / train_from_scratch. "
+                             "Default: '' (off)")
+    parser.add_argument("--terrain-hparams", default="", type=str,
+                        help="--terrain-model: the map GP's fixed hyperparameters (terrain_map.py "
+                             "hparams JSON)")
     parser.add_argument("--bag-check", default="true", type=parse_bool,
                         help="OptiTrack sanity check (bag_check.py): the live pose before each trial "
                              "and every finished bag (flipped attitude, missing / sparse pose, jumps, "
@@ -1200,7 +1256,7 @@ def main():
                         help="train_from_scratch + waypoint_mode gp: the last bootstrap trial and "
                              f"the next {EARLY_GOAL_TRIALS - 1} (trials 5-8 with the defaults) only "
                              "take GP goals at least this far (m) from walls and craters "
-                             "(gp_explorer --min-clearance, normally 1.0). <= 0 = off. Default: 1.25")
+                             "(gp_explorer --min-clearance, normally 0.75 since 12/10). <= 0 = off. Default: 1.25")
     parser.add_argument("--lawnmower-clearance", default=0.75, type=float,
                         help="waypoint-mode lawnmower: lanes keep at least this far (m) from walls and "
                              "craters in the map. 0.75 since 12/02 (11/24 map: lanes 6/5/5, closest "
@@ -1286,6 +1342,18 @@ def main():
     if args.terrain_gp and not args.train_from_scratch:
         log("WARNING: --terrain-gp only applies with --train-from-scratch -- ignored")
         args.terrain_gp = False
+
+    tm_cfg = None
+    if args.terrain_model:
+        if args.train_from_scratch or args.retrain_dynamics:
+            sys.exit("FATAL: --terrain-model drives a fixed model -- not with train_from_scratch / "
+                     "retrain_dynamics")
+        tm_cfg = {"model": Path(args.terrain_model).expanduser().resolve(),
+                  "hparams": Path(args.terrain_hparams).expanduser().resolve() if args.terrain_hparams else None}
+        if not tm_cfg["model"].exists():
+            sys.exit(f"FATAL: --terrain-model {tm_cfg['model']} does not exist")
+        if tm_cfg["hparams"] is None or not tm_cfg["hparams"].exists():
+            sys.exit("FATAL: --terrain-model needs --terrain-hparams (terrain_map.py hparams JSON)")
 
     fs_cfg = None
     if args.train_from_scratch:
@@ -1607,6 +1675,13 @@ def main():
             log("terrain_nn: no terrain checkpoint in this bag_dir yet -- the deployed (plain) "
                 "model drives until the first retrain, which starts from a blank init")
 
+    if tm_cfg is not None:
+        log(f"terrain model {tm_cfg['model']} (fixed weights); its map starts from this run's bags "
+            f"only (flat before any), rebuilt after every bag")
+        if not deploy_terrain_map(pose_node, tm_cfg, bag_dir, "start", first=True):
+            sys.exit("FATAL: could not deploy the terrain model's start map")
+        live_mode = "neural_network"
+
     pending = None  # --async-training: the background iteration started after the last trial
     try:
         initial_bag = bag_dir / "initial_bag"
@@ -1651,6 +1726,8 @@ def main():
             if outcome != "safety_stop":
                 check_finished_bag(pose_node, bag_dir, "initial_bag", args.bag_check)
             run_gp_uncertainty(gp_uncertainty_path, bag_dir, "initial_bag")
+            if tm_cfg is not None:
+                deploy_terrain_map(pose_node, tm_cfg, bag_dir, "initial_bag")
             if fs_cfg is not None:
                 record_deployed_model(bag_dir, "initial_bag", fs_cfg)
             if outcome == "reached":
@@ -1790,6 +1867,8 @@ def main():
             if outcome != "safety_stop":
                 check_finished_bag(pose_node, bag_dir, bag_name, args.bag_check)
             run_gp_uncertainty(gp_uncertainty_path, bag_dir, bag_name)
+            if tm_cfg is not None:
+                deploy_terrain_map(pose_node, tm_cfg, bag_dir, bag_name)
             if fs_cfg is not None:
                 record_deployed_model(bag_dir, bag_name, fs_cfg)
             if outcome == "reached":

@@ -36,6 +36,10 @@ TURN_SESSIONS = ["turn_test_12_09_1639", "turn_test_12_09_1648", "ramp_test_021_
 HELD_OUT_BAGS = {("turn_data_12_09_1756", "bag_175940")}       # turn-data round 2
 # commands driven while the motors were off from the start (12/09 session 1: after cmd 8's fault)
 MOTORS_OFF = {"turn_test_12_09_1639": {9, 10, 11, 12}}
+# 12/10 model: + the 12/09 Nav2 maneuver tests (bags in runs/; vx 0.2, wz up to 1.0); two bags with a
+# motor at PWM 0 while commanded (0.5 s / 2.5 s) left out. --no-maneuvers = the 12/09 data set.
+MANEUVER_SESSIONS = ["maneuvers_12_09_1916", "maneuvers_r2_12_09_2123", "maneuvers_uturn_12_09_2230"]
+MANEUVER_BAD = {("maneuvers_12_09_1916", "09_B_turn90_R2"), ("maneuvers_12_09_1916", "30_B_lane_R2")}
 
 
 def trial_bags(folder: Path):
@@ -95,6 +99,7 @@ def main():
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--gpu-mem-frac", type=float, default=0.38)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--no-maneuvers", action="store_true", help="leave out MANEUVER_SESSIONS (12/09 data set)")
     ap.add_argument("--max-epochs", type=int, default=None, help="default: dynamics_retrain.MAX_EPOCHS")
     a = ap.parse_args()
     out = a.out.expanduser()
@@ -130,6 +135,13 @@ def main():
         for b in session_bags(f):
             src = b if not wins else filtered_copy(b, wins, out / "filtered" / f"{name}_{b.name}")
             (held if (name, b.name) in HELD_OUT_BAGS else train).append((src, None, name))
+    n_man = 0
+    for name in ([] if a.no_maneuvers else MANEUVER_SESSIONS):
+        for b in sorted((AL / name / "runs").iterdir()):
+            if (b / "metadata.yaml").exists() and (name, b.name) not in MANEUVER_BAD:
+                train.append((b, None, name))
+                n_man += 1
+    print(f"maneuver bags: {n_man}", flush=True)
     print(f"training folders: {len(folders)} runs + {len(TURN_SESSIONS)} turn sessions, {len(train)} bags; "
           f"held out: rosbags_12_06_26_test_set + {[str(h[0]) for h in held]}", flush=True)
 
