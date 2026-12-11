@@ -463,19 +463,24 @@ class GPExplorer(Node):
         return p.position.x, p.position.y, yaw
 
     def compute_path(self, sx: float, sy: float,
-                     gx: float, gy: float) -> np.ndarray | None:
+                     gx: float, gy: float, syaw: float = 0.0) -> np.ndarray | None:
         if not self._ac.wait_for_server(timeout_sec=5.0):
             self.get_logger().error('compute_path_to_pose action server not available')
             sys.exit(1)
         goal = ComputePathToPose.Goal()
         goal.use_start  = True
         goal.planner_id = self._resolve_planner_id()
-        for pose, (px, py) in ((goal.start, (sx, sy)), (goal.goal, (gx, gy))):
+        # start = the rover's actual heading (syaw), as Nav2 plans the trial from it. 12/11: was
+        # heading 0 (east) for every candidate -- the scored paths differed from the driven plans
+        # (12/10 GP run: max gap median 0.67 m, short goals behind the rover scored ~1.1 m but
+        # needed ~3 m). The goal keeps heading 0 (GridBasedCustom ignore_goal_heading).
+        for pose, (px, py, yaw) in ((goal.start, (sx, sy, syaw)), (goal.goal, (gx, gy, 0.0))):
             pose.header.frame_id    = GLOBAL_FRAME
             pose.header.stamp       = self.get_clock().now().to_msg()
             pose.pose.position.x    = float(px)
             pose.pose.position.y    = float(py)
-            pose.pose.orientation.w = 1.0
+            pose.pose.orientation.z = float(np.sin(yaw / 2.0))
+            pose.pose.orientation.w = float(np.cos(yaw / 2.0))
         future = self._ac.send_goal_async(goal)
         rclpy.spin_until_future_complete(self, future, timeout_sec=10.0)
         handle = future.result()
@@ -589,7 +594,7 @@ def main():
     path_lengths_m = []
 
     for i, (gx, gy) in enumerate(candidates):
-        pts = node.compute_path(cx, cy, gx, gy)
+        pts = node.compute_path(cx, cy, gx, gy, cyaw)
         if pts is None or len(pts) < 2:
             continue
         length = float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1)))
