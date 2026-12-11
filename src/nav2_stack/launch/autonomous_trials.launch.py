@@ -231,8 +231,9 @@ def generate_launch_description():
         DeclareLaunchArgument('spiral_radius', default_value='1.8',
                               description='waypoint_mode spiral: inner circle radius = tightest '
                                           'turn (m)'),
-        DeclareLaunchArgument('lawnmower_spacing', default_value='0.8',
-                              description='waypoint_mode lawnmower: distance between lanes (m)'),
+        DeclareLaunchArgument('lawnmower_spacing', default_value='0.4',
+                              description='waypoint_mode lawnmower: distance between lanes (m); '
+                                          '0.4 since 12/11 (was 0.8)'),
         DeclareLaunchArgument('lawnmower_drive', default_value='zigzag_heading',
                               description='waypoint_mode lawnmower (default zigzag_heading since '
                                           '11/21, the V6 setup): path (S-curve lanes, path '

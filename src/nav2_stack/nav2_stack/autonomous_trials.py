@@ -995,6 +995,54 @@ def run_gp_uncertainty(script: Path, bag_dir: Path, bag_name: str):
         log(f"WARNING: gp_uncertainty.py failed for {bag_name}: {e}")
 
 
+def load_edge_returns(bag_dir: Path) -> dict:
+    """bag_dir/edge_returns.csv: trial -> {lane_y, x_back} of the lawnmower edge-lane return trips
+    decided so far (a resumed run keeps its pattern; see check_edge_lane)."""
+    path = bag_dir / "edge_returns.csv"
+    if not path.exists():
+        return {}
+    return {int(r["trial"]): {"lane_y": float(r["lane_y"]), "x_back": float(r["x_back"])}
+            for r in csv.DictReader(open(path))}
+
+
+def check_edge_lane(bag_dir: Path, bag_name: str, i: int, edge_eval, edge_returns: dict):
+    """After a lawnmower edge lane (trial i): how much of the lane the rover drove close to its
+    height (lawnmower.edge_coverage, from the bag); below EDGE_MIN_COVER, trial i + 1 drives it
+    straight back (recorded in edge_returns.csv and edge_returns)."""
+    from nav2_stack import lawnmower as lmw
+    lane_y, x_start, x_far = edge_eval
+    try:
+        import rosbag2_py
+        from rclpy.serialization import deserialize_message
+        from geometry_msgs.msg import PoseStamped as _PS
+        r = rosbag2_py.SequentialReader()
+        r.open(rosbag2_py.StorageOptions(uri=str(bag_dir / bag_name), storage_id=""),
+               rosbag2_py.ConverterOptions("", ""))
+        r.set_filter(rosbag2_py.StorageFilter(topics=["/rover/pose"]))
+        xy = []
+        while r.has_next():
+            _, raw, _ = r.read_next()
+            m = deserialize_message(raw, _PS)
+            xy.append((m.pose.position.x, m.pose.position.y))
+        cover = lmw.edge_coverage(xy, lane_y, x_start, x_far)
+    except Exception as e:
+        log(f"WARNING: edge-lane check of {bag_name} failed ({e}) -- no return trip")
+        return
+    if cover >= lmw.EDGE_MIN_COVER:
+        log(f"{bag_name}: edge lane y = {lane_y:.2f} driven well ({cover:.0%} of it within "
+            f"{lmw.EDGE_TOL:g} m) -- no return trip")
+        return
+    edge_returns[i + 1] = {"lane_y": lane_y, "x_back": x_start}
+    path = bag_dir / "edge_returns.csv"
+    new = not path.exists()
+    with open(path, "a") as f:
+        if new:
+            f.write("trial,after,lane_y,x_back,coverage\n")
+        f.write(f"{i + 1},{bag_name},{lane_y:.4f},{x_start:.4f},{cover:.3f}\n")
+    log(f"{bag_name}: edge lane y = {lane_y:.2f} only {cover:.0%} driven within {lmw.EDGE_TOL:g} m "
+        f"(< {lmw.EDGE_MIN_COVER:.0%}) -- trial {i + 1} drives it back to x = {x_start:.2f}")
+
+
 TERRAIN_MAP_TIMEOUT = 300.0   # s, one terrain_map.py refresh (CPU)
 
 
@@ -1220,8 +1268,9 @@ def main():
     parser.add_argument("--spiral-radius", default=1.8, type=float,
                         help="waypoint-mode spiral: radius of the inner circle = the tightest turn "
                              "(m). Default: 1.8")
-    parser.add_argument("--lawnmower-spacing", default=0.8, type=float,
-                        help="waypoint-mode lawnmower: distance between lanes (m). Default: 0.8")
+    parser.add_argument("--lawnmower-spacing", default=0.4, type=float,
+                        help="waypoint-mode lawnmower: distance between lanes (m). Default: 0.4 "
+                             "(since 12/11, was 0.8)")
     parser.add_argument("--lawnmower-drive", default="zigzag_heading",
                         choices=["path", "zigzag", "zigzag_heading"],
                         help="waypoint-mode lawnmower: path = S-curve lanes straight to the "
@@ -1753,6 +1802,7 @@ def main():
 
         n_success = 0
         n_run = 0
+        edge_returns = load_edge_returns(bag_dir)   # lawnmower: trial -> edge-lane return trip
         for i in range(start_i, args.n_trajectories + 1):
             n_run += 1
             traj_name = f"traj_{i:02d}"
@@ -1763,6 +1813,7 @@ def main():
             set_path_align(i, bag_name)
 
             bag_path = bag_dir / bag_name
+            edge_eval = None   # lawnmower edge lane: (lane y, x start, x far) to check afterwards
             for attempt in range(1, NO_MOVEMENT_MAX_ATTEMPTS + 1):
                 # a rover left in an obstacle by the last trial would make
                 # gp_explorer find no path from it at all -- drive it out
@@ -1782,14 +1833,55 @@ def main():
                         log(f"{traj_name}: no feasible dynamics trajectory, even after repositioning")
                         goal_xy, outcome = (math.nan, math.nan), "no_movement"
                 elif pattern is not None:
-                    leg = pattern["legs"][(i - 1) % len(pattern["legs"])]
-                    trial_csv = write_pattern_trial(bag_dir, traj_name, leg, pattern["drive"],
-                                                    pattern["name"])
-                    goal_xy = leg.points[-1]
-                    what = (f"spiral leg {i} {leg.direction}, r {leg.r0:.2f} -> {leg.r1:.2f} m"
-                            if pattern["name"] == "spiral" else f"lawnmower {leg.label}")
-                    log(f"{traj_name}: {what}, {leg.length:.1f} m, from ({leg.points[0][0]:.2f}, "
-                        f"{leg.points[0][1]:.2f}) to ({goal_xy[0]:.2f}, {goal_xy[1]:.2f})")
+                    # lawnmower zigzag: edge-lane return trips (edge_returns) are extra trials --
+                    # the pattern's leg index skips them, and after an odd number of them the
+                    # rover is at the other end of the lanes, so the legs run mirrored
+                    zigzag = pattern["name"] == "lawnmower" and pattern["drive"] in ZIGZAG_DRIVES
+                    n_ret = sum(1 for t in edge_returns if t < i) if zigzag else 0
+                    ret = edge_returns.get(i) if zigzag else None
+                    leg = None
+                    if ret is None:
+                        k = (i - 1 - n_ret) % len(pattern["legs"])
+                        leg = pattern["legs"][k]
+                        if n_ret % 2 and getattr(leg, "ends", None) is not None:
+                            from nav2_stack.lawnmower import mirror_leg
+                            leg = mirror_leg(leg, pattern["legs"][k - 1] if k > 0 else None)
+                        follow_args = pattern_follow_args(pattern["drive"], leg, args.lawnmower_cusp_tolerance >= 0)
+                        route = None if pattern["drive"] in ZIGZAG_DRIVES else leg.points
+                    if ret is not None or (getattr(leg, "edge", False) and pattern["drive"] in ZIGZAG_DRIVES):
+                        # lawnmower edge lane (or its return trip): an explicit path from where
+                        # the rover is onto the lane and along it (lawnmower.edge_path), followed
+                        # by the controller -- not planned (see lawnmower.EDGE_LANES)
+                        from nav2_stack.lawnmower import edge_path
+                        for _ in range(10):
+                            rclpy.spin_once(pose_node, timeout_sec=0.05)
+                        p0 = pose_node.pose()
+                        lane_y, x_to = (ret["lane_y"], ret["x_back"]) if ret is not None else \
+                            (leg.points[-1][1], leg.points[-1][0])
+                        start = (p0[0], p0[1]) if p0 is not None else (leg.points[0] if leg else (x_to, lane_y))
+                        route = edge_path(start, lane_y, x_to)
+                        trial_csv = bag_dir / f"{traj_name}_{pattern['name']}.csv"
+                        with open(trial_csv, "w") as f:
+                            f.write("x,y,z\n")
+                            for x, y in route:
+                                f.write(f"{x:.4f},{y:.4f},0.0\n")
+                        follow_args = ["follow_mode:=path"]
+                        log(f"{traj_name}: {'edge lane RETURN trip' if ret is not None else 'edge lane'} "
+                            f"as an explicit path ({len(route)} points) from ({start[0]:.2f}, "
+                            f"{start[1]:.2f}) along y = {lane_y:.2f} to x = {x_to:.2f}")
+                    else:
+                        trial_csv = write_pattern_trial(bag_dir, traj_name, leg, pattern["drive"],
+                                                        pattern["name"])
+                    goal_xy = route[-1] if ret is not None else leg.points[-1]
+                    if leg is not None:
+                        what = (f"spiral leg {i} {leg.direction}, r {leg.r0:.2f} -> {leg.r1:.2f} m"
+                                if pattern["name"] == "spiral" else f"lawnmower {leg.label}"
+                                + (" (mirrored after an edge-lane return trip)" if n_ret % 2 else ""))
+                        log(f"{traj_name}: {what}, {leg.length:.1f} m, from ({leg.points[0][0]:.2f}, "
+                            f"{leg.points[0][1]:.2f}) to ({goal_xy[0]:.2f}, {goal_xy[1]:.2f})")
+                    # an edge lane driven badly gets one return trip as the next trial (below)
+                    edge_eval = ((leg.ends[0], leg.points[0][0], leg.points[-1][0])
+                                 if zigzag and leg is not None and leg.edge else None)
                     relax, relax_state = None, {"t0": time.monotonic()}
                     if relax_params:
                         def _relax(dist, st=relax_state):
@@ -1806,9 +1898,7 @@ def main():
                         relax = (args.lawnmower_relax_after, _relax)
                     try:
                         outcome = run_one_trial(bag_dir, bag_name, trial_csv, goal_xy, pose_node,
-                                                traj_name, pattern_follow_args(pattern["drive"], leg, args.lawnmower_cusp_tolerance >= 0),
-                                                None if pattern["drive"] in ZIGZAG_DRIVES else leg.points,
-                                                relax=relax)
+                                                traj_name, follow_args, route, relax=relax)
                     finally:
                         if "dist" in relax_state:
                             for p, v in relax_params.items():
@@ -1869,6 +1959,8 @@ def main():
             run_gp_uncertainty(gp_uncertainty_path, bag_dir, bag_name)
             if tm_cfg is not None:
                 deploy_terrain_map(pose_node, tm_cfg, bag_dir, bag_name)
+            if edge_eval is not None and outcome != "safety_stop" and i < args.n_trajectories:
+                check_edge_lane(bag_dir, bag_name, i, edge_eval, edge_returns)
             if fs_cfg is not None:
                 record_deployed_model(bag_dir, bag_name, fs_cfg)
             if outcome == "reached":
