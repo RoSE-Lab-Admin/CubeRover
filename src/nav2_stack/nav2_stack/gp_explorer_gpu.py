@@ -385,7 +385,17 @@ MIN_DIST_FALLBACKS = (0.75,)   # 12/10: was (2.0, 1.5) with --min-dist 2.5
 
 
 def sample_candidates(free_mask: np.ndarray, current_xy: np.ndarray,
-                      current_yaw: float, n: int, min_dist: float) -> np.ndarray:
+                      current_yaw: float, n: int, min_dist: float,
+                      max_dist: float = 0.0) -> np.ndarray:
+    """Up to n free cells at least min_dist (fallbacks MIN_DIST_FALLBACKS) and, with max_dist > 0,
+    at most max_dist straight-line from the rover (--max-path-length: a planned path is never
+    shorter than the straight line, so goals further away could only be rejected after planning)."""
+    if max_dist > 0:
+        near = sample_candidates(free_mask, current_xy, current_yaw, n, min_dist, -max_dist)
+        if near is not None:
+            return near
+        print(f'  [warn] no candidates within {max_dist:g} m -- sampling without the max distance')
+        max_dist = 0.0
     H, W = free_mask.shape
     rows, cols = np.where(free_mask)
     for dist in [min_dist] + [d for d in MIN_DIST_FALLBACKS if d < min_dist]:
@@ -393,7 +403,8 @@ def sample_candidates(free_mask: np.ndarray, current_xy: np.ndarray,
         out = []
         for i in perm:
             wx, wy = pixel_to_world(cols[i], rows[i], H)
-            if np.hypot(wx - current_xy[0], wy - current_xy[1]) < dist:
+            d = np.hypot(wx - current_xy[0], wy - current_xy[1])
+            if d < dist or (max_dist < 0 and d > -max_dist):
                 continue
             # 12/10: no heading filter any more (goals 60-120 deg to either side were dropped);
             # with 0.7 m planner turns they are reachable, and the score divides by the planned
@@ -406,6 +417,8 @@ def sample_candidates(free_mask: np.ndarray, current_xy: np.ndarray,
                 print(f'  [warn] no candidates >= {min_dist} m away -- relaxed min-dist to {dist} m '
                       f'({len(out)} candidates)')
             return np.array(out)
+    if max_dist < 0:            # the max-distance attempt found nothing: caller falls back
+        return None
     sys.exit(f'[error] No valid candidates (min-dist tried down to '
              f'{min([min_dist] + list(MIN_DIST_FALLBACKS))} m) — check map, --current-yaw')
 
@@ -535,6 +548,11 @@ def main():
                              'grid), was 1.0')
     parser.add_argument('--name',          required=True, type=str,
                         help='Run name — saved as <bag-dir>/<name>_path.csv')
+    parser.add_argument('--max-path-length', default=3.0, type=float,
+                        help='Only score candidates whose planned path is at most this long (m); '
+                             'goals are also only sampled within this straight-line distance. If '
+                             'no candidate qualifies, all are scored (warned). Default 3.0 (12/12); '
+                             '0 = off')
     parser.add_argument('--n-iter',        default=100,  type=int,
                         help='Adam iterations for GP hyperparameter training (default 100)')
     parser.add_argument('--revisit-sigma', default=1.0,  type=float,
@@ -575,7 +593,7 @@ def main():
 
     sample_mask = build_free_mask(args.map, args.min_clearance)
     candidates  = sample_candidates(sample_mask, current_xy, cyaw,
-                                    args.n_samples, args.min_dist)
+                                    args.n_samples, args.min_dist, args.max_path_length)
     # 12/10: the ALC reference points are gp_uncertainty's evaluation grid (the coverage metric
     # the runs are compared on), the same every call -- was N_REF_POINTS random free cells
     # (ref_mask), re-drawn every call
@@ -626,6 +644,20 @@ def main():
         print(f'  WARNING: ROS shutdown failed ({e}) -- continuing, paths are already planned',
               flush=True)
 
+    # --max-path-length: only paths up to that length are scored
+    if args.max_path_length > 0 and valid_goals:
+        keep = [k for k, L in enumerate(path_lengths_m) if L <= args.max_path_length]
+        print(f'  max path length {args.max_path_length:g} m: {len(keep)} of {len(valid_goals)} '
+              f'planned paths qualify', flush=True)
+        if keep:
+            valid_goals    = [valid_goals[k] for k in keep]
+            valid_paths    = [valid_paths[k] for k in keep]
+            eval_paths     = [eval_paths[k] for k in keep]
+            path_lengths_m = [path_lengths_m[k] for k in keep]
+        else:
+            print(f'  [warn] no planned path within {args.max_path_length:g} m -- scoring all '
+                  f'{len(valid_goals)} instead', flush=True)
+
     # ── 4. Batch ALC on GPU ───────────────────────────────────────────────────
     n_valid = len(valid_goals)
     print(f'\n[4/5] Computing Cohn ALC for {n_valid} paths on {device} …')
@@ -673,6 +705,8 @@ def main():
     print(f'  x = {bx:.4f}')
     print(f'  y = {by:.4f}')
     print(f'  ALC / distance score = {scores[best]:.6f}')
+    print(f'  planned path length  = {path_lengths_m[best]:.2f} m'
+          + (f' (max {args.max_path_length:g} m)' if args.max_path_length > 0 else ''))
     print(f'  ({n_valid} of {len(candidates)} candidates had valid paths)')
     print(f'  planned path saved → {out_path}')
     print(f'  goal pose saved    → {pose_csv}')

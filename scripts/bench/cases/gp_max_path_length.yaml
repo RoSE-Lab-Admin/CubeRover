@@ -1,0 +1,8 @@
+# 12/12: gp_max_path_length (gp_explorer_gpu.py --max-path-length): only goals whose planned path is
+# at most this long. gp_max3 vs the default (off).
+defaults:
+  yaw_scale: 0.7
+  args: {waypoint_mode: gp}
+cases:
+  - {name: gp_max3, n: 4, args: {gp_max_path_length: 3.0}}
+  - {name: gp_off, n: 4}

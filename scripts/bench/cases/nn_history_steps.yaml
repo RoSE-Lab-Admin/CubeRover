@@ -1,0 +1,7 @@
+# 12/12: nn_history_steps launch option -- train from scratch without input history (0) for one run.
+defaults:
+  yaw_scale: 0.7
+  args: {waypoint_mode: gp, train_from_scratch: true, from_scratch_n_bootstrap: 1, terrain_nn: true,
+         async_training: false, failure_weighting: true}
+cases:
+  - {name: hist0, n: 3, args: {nn_history_steps: 0}, timeout: 1500}

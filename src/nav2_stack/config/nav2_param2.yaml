@@ -90,14 +90,18 @@ controller_server:
       # ── Dynamics correction ──────────────────────────────────────────────────
       # dynamics_mode: "kinematics" (default, no correction) | "linear" | "neural_network"
       # Set once, requires a relaunch to change (not a live-reconfigurable param).
-      dynamics_mode: "neural_network" # ("kinematics" for the 10/14 kinematics baseline trials)
+      # 12/12: kinematics at startup -- the built-in default model (v11 teacher MLP) is not used;
+      # autonomous_trials / run_maneuvers switch to neural_network when they deploy a model.
+      dynamics_mode: "kinematics"
       # nn_hidden_width: one of 8/16/32/64/128 -- only used when dynamics_mode == "neural_network".
       # Selects which exported model to load: models/ar_mlp/mlp<width>_ar_velocity_teacher.pt
       nn_hidden_width: 128
       # fork-only: past applied commands (cmd_vel_out) the MLP sees besides the current step
       # (0 = off: the current command only). dynamics_retrain/autonomous_trials train with the
       # same value; a model trained with a different value is refused (kinematics fallback).
-      nn_history_steps: 4
+      # 12/12: 0 (was 4) -- no measurable difference after ~40 m of data (4 from-scratch GP runs);
+      # autonomous_trials --terrain-model matches the fixed model's own history (4 for terrain_1209).
+      nn_history_steps: 0
       # nn_model_path: absolute path to a TorchScript .pt file, overrides the
       # nn_hidden_width-derived default path above.
       #nn_model_path: "/path/to/custom_model_scripted.pt"

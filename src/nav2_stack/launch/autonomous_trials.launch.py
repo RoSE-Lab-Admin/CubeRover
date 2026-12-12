@@ -98,6 +98,8 @@ def launch_setup(context):
             '--dyn-hold-s', LaunchConfiguration('dyn_hold_s'),
             '--dyn-min-radius', LaunchConfiguration('dyn_min_radius'),
             '--bag-check', LaunchConfiguration('bag_check'),
+            '--gp-max-path-length', LaunchConfiguration('gp_max_path_length'),
+            '--nn-history-steps', LaunchConfiguration('nn_history_steps'),
             '--terrain-model', LaunchConfiguration('terrain_model'),
             '--terrain-hparams', LaunchConfiguration('terrain_hparams'),
             '--spiral-drive', LaunchConfiguration('spiral_drive'),
@@ -206,6 +208,13 @@ def generate_launch_description():
                               description='waypoint_mode gp_dyn: dynamics trajectories per gp trial'),
         DeclareLaunchArgument('dyn_block_size', default_value='6',
                               description='waypoint_mode dyn: dynamics trajectories per trial / bag'),
+        DeclareLaunchArgument('nn_history_steps', default_value='-1',
+                              description='past commands in the dynamics NN input for this run (0 = '
+                                          'current command only; models trained with it, controller '
+                                          'switched at startup). -1 = nav2_param2.yaml (default)'),
+        DeclareLaunchArgument('gp_max_path_length', default_value='3.0',
+                              description='waypoint_mode gp / gp_dyn: only goals whose planned path '
+                                          'is at most this long (m). 3.0 since 12/12; 0 = off'),
         DeclareLaunchArgument('terrain_model', default_value='',
                               description='fixed terrain NN (TorchScript) for the whole run; its '
                                           'ground map starts flat and is rebuilt after every bag '

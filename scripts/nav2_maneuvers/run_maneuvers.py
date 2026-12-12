@@ -435,6 +435,9 @@ def main():
         if a.model is not None:
             at.push_dynamics_mode(node, "neural_network")
             at.push_model_path(node, a.model.expanduser().resolve())
+            # the controller refuses a model trained with another history length (kinematics)
+            at.set_controller_param(node, "FollowPath.nn_history_steps",
+                                    at.model_history_steps(a.model.expanduser().resolve()))
             at.reload_controller(node)
         apply(node, SESSION_CTRL, SESSION_PLAN)
         print(f"{len(runs)} runs to go ({len(done)} already recorded); configurations "

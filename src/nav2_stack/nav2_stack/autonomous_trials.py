@@ -778,6 +778,18 @@ def push_dynamics_mode(node: PoseWatcher, mode: str):
     set_controller_param(node, "FollowPath.dynamics_mode", mode)
 
 
+def model_history_steps(model_path: Path) -> int:
+    """history_steps recorded in a TorchScript model (0 for models without it), read in a
+    child python (torch is not imported into this process)."""
+    code = ('import torch,sys; m=torch.jit.load(sys.argv[1], map_location="cpu"); '
+            'print(int(getattr(m, "history_steps", 0)))')
+    out = subprocess.run([sys.executable, "-c", code, str(model_path)], capture_output=True,
+                         text=True, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""}, timeout=120)
+    if out.returncode != 0:
+        sys.exit(f"FATAL: cannot read history_steps of {model_path}: {out.stderr.strip()[-300:]}")
+    return int(out.stdout.strip().splitlines()[-1])
+
+
 def push_model_path(node: PoseWatcher, model_path: Path):
     log(f"pushing nn_model_path={model_path} into the live controller")
     set_controller_param(node, "FollowPath.nn_model_path", str(model_path))
@@ -955,7 +967,7 @@ def pattern_follow_args(drive: str, leg, cusp_axis: bool = False):
 
 
 def run_gp_explorer(gp_explorer_path: Path, bag_dir: Path, name: str,
-                    min_clearance: float = None) -> bool:
+                    min_clearance: float = None, max_path_length: float = 0.0) -> bool:
     # gp_explorer_gpu.py's own --map default is Path(__file__).resolve().parent.parent
     # / 'maps' / 'map.pgm' -- only correct when run from source. From the
     # installed location that resolves to .../site-packages/maps/map.pgm (wrong).
@@ -968,7 +980,8 @@ def run_gp_explorer(gp_explorer_path: Path, bag_dir: Path, name: str,
         result = subprocess.run(
             [sys.executable, str(gp_explorer_path), "--bag-dir", str(bag_dir), "--name", name,
              "--map", str(map_path),
-             *(["--min-clearance", f"{min_clearance:g}"] if min_clearance else [])])
+             *(["--min-clearance", f"{min_clearance:g}"] if min_clearance else []),
+             "--max-path-length", f"{max(max_path_length, 0.0):g}"])
         if result.returncode == 0:
             return True
         log(f"attempt {attempt} failed (exit code {result.returncode})")
@@ -1242,6 +1255,16 @@ def main():
                         help="waypoint-mode gp_dyn / dyn: tightest commanded turn |vx| / |wz| (m) a "
                              "dynamics trajectory may use (the kinematics radius; the real rover "
                              "turns ~4x wider); turns on the spot are never used. Default: 0.3")
+    parser.add_argument("--nn-history-steps", default=-1, type=int,
+                        help="Past commands in the dynamics NN's input for this run (0 = the current "
+                             "command only): models are trained with it and the controller is "
+                             "switched to it at startup. -1 = nav2_param2.yaml's nn_history_steps "
+                             "(default)")
+    parser.add_argument("--gp-max-path-length", default=3.0, type=float,
+                        help="waypoint modes gp / gp_dyn: gp_explorer_gpu.py only picks goals whose "
+                             "planned path is at most this long (m; --max-path-length). Default 3.0 "
+                             "since 12/12 (12/12 runs: same coverage after ~60 m, ~4-5x better at "
+                             "30-45 m, twice the turning data); 0 = off")
     parser.add_argument("--terrain-model", default="", type=str,
                         help="A fixed terrain NN (TorchScript, e.g. train_fixed_terrain.py's) driven the "
                              "whole run without retraining; its ground map starts FLAT and is rebuilt "
@@ -1380,6 +1403,13 @@ def main():
 
     yaml_path = Path(get_package_share_directory("nav2_stack")) / "config" / "nav2_param2.yaml"
     parsed = parse_nav2_param_yaml(yaml_path.read_text())
+    if args.nn_history_steps >= 0 and args.nn_history_steps != parsed["nn_history_steps"]:
+        log(f"nn_history_steps {args.nn_history_steps} for this run (nav2_param2.yaml: "
+            f"{parsed['nn_history_steps']}): models are trained with it, and the controller is "
+            f"switched to it at startup")
+        parsed["nn_history_steps"] = args.nn_history_steps
+    elif args.nn_history_steps >= 0:
+        args.nn_history_steps = -1      # same as the yaml: nothing to switch
 
     if args.train_from_scratch and args.retrain_dynamics:
         log("WARNING: both --train-from-scratch and --retrain-dynamics are true -- "
@@ -1403,6 +1433,17 @@ def main():
             sys.exit(f"FATAL: --terrain-model {tm_cfg['model']} does not exist")
         if tm_cfg["hparams"] is None or not tm_cfg["hparams"].exists():
             sys.exit("FATAL: --terrain-model needs --terrain-hparams (terrain_map.py hparams JSON)")
+        # the controller refuses a model trained with another history length (kinematics
+        # fallback): run the controller at the fixed model's own history (terrain_1209: 4)
+        hist = model_history_steps(tm_cfg["model"])
+        if args.nn_history_steps >= 0 and args.nn_history_steps != hist:
+            sys.exit(f"FATAL: --nn-history-steps {args.nn_history_steps} but {tm_cfg['model'].name} "
+                     f"was trained with {hist}")
+        if hist != parsed["nn_history_steps"]:
+            log(f"terrain model trained with {hist} history steps (nav2_param2.yaml: "
+                f"{parsed['nn_history_steps']}): the controller is switched to {hist} at startup")
+            parsed["nn_history_steps"] = hist
+            args.nn_history_steps = hist
 
     fs_cfg = None
     if args.train_from_scratch:
@@ -1587,6 +1628,12 @@ def main():
             log("WARNING: dynamics exploration without train_from_scratch: no NN check, "
                 "kinematics checks only")
     wait_for_nav2_active()
+    if args.nn_history_steps >= 0:
+        # a startup parameter of the controller (read when NNDynamics is built): set, then reload;
+        # a model trained with another history length is refused (kinematics fallback)
+        set_controller_param(pose_node, "FollowPath.nn_history_steps", int(args.nn_history_steps))
+        reload_controller(pose_node)
+        log(f"controller: nn_history_steps = {args.nn_history_steps}")
     # PathAlignCritic keeps MPPI on the line of a path that is not replanned (spiral /
     # lawnmower in path mode, at --path-drive-align-weight 30; nav2_param2.yaml: on at 14).
     # --lawnmower-path-align: also on for the zigzag drives (11/21 V5 test), at its own weight. GP trials: on at
@@ -1919,7 +1966,8 @@ def main():
                         early_clr = args.early_goal_clearance
                         log(f"{traj_name}: early NN trial -- GP goals >= {early_clr:g} m from "
                             f"walls and craters")
-                    if not run_gp_explorer(gp_explorer_path, bag_dir, traj_name, early_clr):
+                    if not run_gp_explorer(gp_explorer_path, bag_dir, traj_name, early_clr,
+                                           args.gp_max_path_length):
                         sys.exit(f"FATAL: gp_explorer_gpu.py failed {GP_EXPLORER_MAX_ATTEMPTS} "
                                  f"times for {traj_name} -- aborting entire run")
                     goal_xy = read_goal_xy(pose_csv)
