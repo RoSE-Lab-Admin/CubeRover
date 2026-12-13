@@ -471,12 +471,16 @@ class GPExplorer(Node):
         p   = self._pose.pose
         q   = p.orientation
         yaw = Rotation.from_quat([q.x, q.y, q.z, q.w]).as_euler('xyz')[2]
+        # [pitch, roll] of the rover now (gp_novel, terrain runs without a terrain model yet)
+        self.attitude = (float(np.arcsin(np.clip(2.0 * (q.w * q.y - q.z * q.x), -1.0, 1.0))),
+                         float(np.arctan2(2.0 * (q.w * q.x + q.y * q.z), 1.0 - 2.0 * (q.x ** 2 + q.y ** 2))))
         print(f'  pose received: x={p.position.x:.3f}  y={p.position.y:.3f}'
               f'  yaw={np.rad2deg(yaw):.1f}°')
         return p.position.x, p.position.y, yaw
 
     def compute_path(self, sx: float, sy: float,
                      gx: float, gy: float, syaw: float = 0.0) -> np.ndarray | None:
+        """Planned path (N, 3) [x, y, yaw] (yaw: gp_novel's direction / curvature), or None."""
         if not self._ac.wait_for_server(timeout_sec=5.0):
             self.get_logger().error('compute_path_to_pose action server not available')
             sys.exit(1)
@@ -507,7 +511,8 @@ class GPExplorer(Node):
         poses = res.result.path.poses
         if not poses:
             return None
-        return np.array([[p.pose.position.x, p.pose.position.y] for p in poses])
+        return np.array([[p.pose.position.x, p.pose.position.y,
+                          2.0 * np.arctan2(p.pose.orientation.z, p.pose.orientation.w)] for p in poses])
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
@@ -559,6 +564,21 @@ def main():
                         help='Soft penalty on goals near where the previous trial started: '
                              'score x (1 - exp(-d^2 / (2 sigma^2))), sigma in m; 0 disables '
                              '(default 1.0)')
+    parser.add_argument('--novelty-weight', default=0.0, type=float,
+                        help='waypoint_mode gp_novel: score = (1 - W) x coverage + W x novelty of the '
+                             'dynamics-model inputs along the path (command_novelty.py), both rescaled '
+                             '0..1 over the candidates. 0 = coverage only (gp, default)')
+    parser.add_argument('--novelty-model', default='kinematics', type=str,
+                        help='gp_novel: the dynamics model the controller runs now (TorchScript .pt), '
+                             'or "kinematics"; the predicted commands invert it')
+    parser.add_argument('--novelty-history', default=0, type=int,
+                        help='gp_novel: past steps in the NN input windows (nn_history_steps)')
+    parser.add_argument('--novelty-terrain', action='store_true',
+                        help='gp_novel: input windows with [pitch, roll] (terrain runs)')
+    parser.add_argument('--novelty-fmean', default=[0.00372449, -0.03188930], type=float, nargs=2,
+                        help='gp_novel: [vx, wz] normalization mean (nav2_param2.yaml linear_model.fmean)')
+    parser.add_argument('--novelty-fstd', default=[0.19342424, 0.31374899], type=float, nargs=2,
+                        help='gp_novel: [vx, wz] normalization std (linear_model.fstd)')
     parser.add_argument('--pose-csv', default=None, type=Path,
                         help='Where to write the chosen goal (default: <pkg>/pose.csv)')
     parser.add_argument('--seed', default=None, type=int,
@@ -608,13 +628,15 @@ def main():
     print('\n[3/5] Planning paths via Nav2 …')
     valid_goals    = []
     valid_paths    = []   # full paths for saving
+    valid_paths_yaw = []  # the same with the pose heading (gp_novel)
     eval_paths     = []   # downsampled for ALC
     path_lengths_m = []
 
     for i, (gx, gy) in enumerate(candidates):
-        pts = node.compute_path(cx, cy, gx, gy, cyaw)
-        if pts is None or len(pts) < 2:
+        pts_yaw = node.compute_path(cx, cy, gx, gy, cyaw)
+        if pts_yaw is None or len(pts_yaw) < 2:
             continue
+        pts = pts_yaw[:, :2]
         length = float(np.sum(np.linalg.norm(np.diff(pts, axis=0), axis=1)))
         if length < 0.05:
             continue
@@ -627,6 +649,7 @@ def main():
 
         valid_goals.append((gx, gy))
         valid_paths.append(pts)
+        valid_paths_yaw.append(pts_yaw)
         # the GP map is of the wheel contacts (MAP_POINTS): score where the wheels will run
         eval_paths.append(wheel_tracks(pts_eval) if MAP_POINTS == "contacts" else pts_eval)
         path_lengths_m.append(length)
@@ -652,6 +675,7 @@ def main():
         if keep:
             valid_goals    = [valid_goals[k] for k in keep]
             valid_paths    = [valid_paths[k] for k in keep]
+            valid_paths_yaw = [valid_paths_yaw[k] for k in keep]
             eval_paths     = [eval_paths[k] for k in keep]
             path_lengths_m = [path_lengths_m[k] for k in keep]
         else:
@@ -668,6 +692,30 @@ def main():
     scores = [alc / length
               for alc, length in zip(alc_scores, path_lengths_m)]
 
+    # gp_novel: coverage and the novelty of the dynamics-model inputs along the path, each
+    # rescaled 0..1 over the candidates, weighted (1 - W) : W
+    nov_rows = None
+    if args.novelty_weight > 0 and scores:
+        try:
+            import command_novelty as cn
+        except ImportError:
+            from nav2_stack import command_novelty as cn
+        t0 = time.time()
+        model_path = None if args.novelty_model in ('', 'kinematics', 'none') else args.novelty_model
+        nov, info = cn.novelty_scores(valid_paths_yaw, model_path, args.bag_dir, args.novelty_fmean,
+                                      args.novelty_fstd, args.novelty_history, args.novelty_terrain,
+                                      att0=getattr(node, 'attitude', None))
+        cov_n, nov_n = cn.minmax(scores), cn.minmax(nov)
+        W = min(max(args.novelty_weight, 0.0), 1.0)
+        combined = (1.0 - W) * cov_n + W * nov_n
+        xy = lambda k: f'({valid_goals[k][0]:.2f}, {valid_goals[k][1]:.2f})'
+        print(f'  novelty: model {info["model"]}, {info["n_ref"]} recorded input windows, '
+              f'{len(nov)} paths in {time.time() - t0:.1f}s; weight {W:g}; best by coverage '
+              f'{xy(int(np.argmax(scores)))}, by novelty {xy(int(np.argmax(nov)))}, '
+              f'combined {xy(int(np.argmax(combined)))}', flush=True)
+        nov_rows = dict(cov=list(scores), cov_n=cov_n, nov=nov, nov_n=nov_n, info=info, W=W)
+        scores = list(combined)
+
     # don't drive back to where the previous trial started (soft, see --revisit-sigma)
     prev_xy = previous_start(args.bag_dir, args.name) if args.revisit_sigma > 0 else None
     if prev_xy is not None and scores:
@@ -678,6 +726,8 @@ def main():
               f'{valid_goals[int(np.argmax(scores))]}')
         raw = scores
         scores = [sc * f for sc, f in zip(scores, factors)]
+        if nov_rows is not None:
+            nov_rows['revisit'] = factors
         for k in np.argsort(scores)[::-1][:5]:
             print(f'    ({valid_goals[k][0]:5.2f}, {valid_goals[k][1]:5.2f})  score {scores[k]:.4g}  '
                   f'(unpenalized {raw[k]:.4g}, x{factors[k]:.2f}, {np.sqrt(d2[k]):.2f} m from start)')
@@ -689,6 +739,22 @@ def main():
 
     best   = int(np.argmax(scores))
     bx, by = valid_goals[best]
+
+    if nov_rows is not None:      # every candidate's terms: reweighting can be redone offline
+        csv_path = args.bag_dir / 'novelty_scores.csv'
+        new = not csv_path.exists()
+        fac = nov_rows.get('revisit', np.ones(len(scores)))
+        with open(csv_path, 'a') as f:
+            if new:
+                f.write('trial,model,weight,goal_x,goal_y,path_len,coverage,coverage_n,novelty,'
+                        'novelty_n,revisit_factor,score,pred_steps,pred_wz_max,chosen\n')
+            for k in range(len(scores)):
+                f.write(f'{args.name},{nov_rows["info"]["model"]},{nov_rows["W"]:g},'
+                        f'{valid_goals[k][0]:.4f},{valid_goals[k][1]:.4f},{path_lengths_m[k]:.3f},'
+                        f'{nov_rows["cov"][k]:.6g},{nov_rows["cov_n"][k]:.4f},{nov_rows["nov"][k]:.6g},'
+                        f'{nov_rows["nov_n"][k]:.4f},{fac[k]:.4f},{scores[k]:.6g},'
+                        f'{nov_rows["info"]["n_steps"][k]},{nov_rows["info"]["wz_max"][k]:.3f},'
+                        f'{int(k == best)}\n')
 
     out_path = args.bag_dir / f'{args.name}_path.csv'
     with open(out_path, 'w') as f:
@@ -704,7 +770,9 @@ def main():
     print(f'\n[5/5] Best exploration goal:')
     print(f'  x = {bx:.4f}')
     print(f'  y = {by:.4f}')
-    print(f'  ALC / distance score = {scores[best]:.6f}')
+    print(f'  {"combined" if nov_rows is not None else "ALC / distance"} score = {scores[best]:.6f}'
+          + (f' (coverage {nov_rows["cov_n"][best]:.2f}, novelty {nov_rows["nov_n"][best]:.2f})'
+             if nov_rows is not None else ''))
     print(f'  planned path length  = {path_lengths_m[best]:.2f} m'
           + (f' (max {args.max_path_length:g} m)' if args.max_path_length > 0 else ''))
     print(f'  ({n_valid} of {len(candidates)} candidates had valid paths)')

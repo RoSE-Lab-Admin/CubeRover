@@ -99,6 +99,7 @@ def launch_setup(context):
             '--dyn-min-radius', LaunchConfiguration('dyn_min_radius'),
             '--bag-check', LaunchConfiguration('bag_check'),
             '--gp-max-path-length', LaunchConfiguration('gp_max_path_length'),
+            '--gp-novelty-weight', LaunchConfiguration('gp_novelty_weight'),
             '--nn-history-steps', LaunchConfiguration('nn_history_steps'),
             '--terrain-model', LaunchConfiguration('terrain_model'),
             '--terrain-hparams', LaunchConfiguration('terrain_hparams'),
@@ -200,7 +201,8 @@ def generate_launch_description():
                                           'gp_dyn = a gp trial, then dyn_ratio dynamics-exploration '
                                           'trajectories (one held [vx, wz] each) in bag dyn_NN; '
                                           'dyn = dynamics-exploration trajectories only, '
-                                          'dyn_block_size per trial'),
+                                          'dyn_block_size per trial; gp_novel = gp goals scored by '
+                                          'coverage and novelty of the dynamics inputs (gp_novelty_weight)'),
         DeclareLaunchArgument('dyn_select', default_value='cosine',
                               description='waypoint_mode gp_dyn / dyn: cosine (least similar to the '
                                           'NN inputs so far), distance (farthest from them) or random'),
@@ -215,6 +217,10 @@ def generate_launch_description():
         DeclareLaunchArgument('gp_max_path_length', default_value='3.0',
                               description='waypoint_mode gp / gp_dyn: only goals whose planned path '
                                           'is at most this long (m). 3.0 since 12/12; 0 = off'),
+        DeclareLaunchArgument('gp_novelty_weight', default_value='0.5',
+                              description='waypoint_mode gp_novel: score = (1 - w) x coverage + w x '
+                                          'novelty of the dynamics-model inputs along the path, both '
+                                          'rescaled 0..1 over the candidates (0.5 = 1:1)'),
         DeclareLaunchArgument('terrain_model', default_value='',
                               description='fixed terrain NN (TorchScript) for the whole run; its '
                                           'ground map starts flat and is rebuilt after every bag '

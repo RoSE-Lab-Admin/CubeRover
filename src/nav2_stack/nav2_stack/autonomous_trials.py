@@ -791,6 +791,14 @@ def model_history_steps(model_path: Path) -> int:
 
 
 def push_model_path(node: PoseWatcher, model_path: Path):
+    if not getattr(node, "nn_model_path_declared", False):
+        # the controller declares nn_model_path only when it is built in neural_network mode;
+        # nav2_param2.yaml starts it on kinematics (12/12). Switch + reload once to declare it
+        # (it stays declared across later reloads, whatever the mode).
+        log("controller: switching to neural_network once so nn_model_path is declared")
+        push_dynamics_mode(node, "neural_network")
+        reload_controller(node)
+        node.nn_model_path_declared = True
     log(f"pushing nn_model_path={model_path} into the live controller")
     set_controller_param(node, "FollowPath.nn_model_path", str(model_path))
 
@@ -967,7 +975,21 @@ def pattern_follow_args(drive: str, leg, cusp_axis: bool = False):
 
 
 def run_gp_explorer(gp_explorer_path: Path, bag_dir: Path, name: str,
-                    min_clearance: float = None, max_path_length: float = 0.0) -> bool:
+                    min_clearance: float = None, max_path_length: float = 0.0,
+                    novelty: dict = None) -> bool:
+    """novelty (waypoint_mode gp_novel): {weight, model (path or None = kinematics), history,
+    terrain, fmean, fstd} -- the controller's current dynamics model, whose inverse predicts the
+    commands along every candidate path (command_novelty.py)."""
+    nov_args = []
+    if novelty is not None:
+        nov_args = ["--novelty-weight", f"{novelty['weight']:g}",
+                    "--novelty-model", str(novelty["model"]) if novelty["model"] else "kinematics",
+                    "--novelty-history", str(int(novelty["history"])),
+                    "--novelty-fmean", *[f"{v:.8g}" for v in novelty["fmean"]],
+                    "--novelty-fstd", *[f"{v:.8g}" for v in novelty["fstd"]],
+                    *(["--novelty-terrain"] if novelty["terrain"] else [])]
+        log(f"{name}: gp_novel -- novelty weight {novelty['weight']:g}, commands predicted with "
+            f"{Path(novelty['model']).name if novelty['model'] else 'kinematics'}")
     # gp_explorer_gpu.py's own --map default is Path(__file__).resolve().parent.parent
     # / 'maps' / 'map.pgm' -- only correct when run from source. From the
     # installed location that resolves to .../site-packages/maps/map.pgm (wrong).
@@ -981,7 +1003,7 @@ def run_gp_explorer(gp_explorer_path: Path, bag_dir: Path, name: str,
             [sys.executable, str(gp_explorer_path), "--bag-dir", str(bag_dir), "--name", name,
              "--map", str(map_path),
              *(["--min-clearance", f"{min_clearance:g}"] if min_clearance else []),
-             "--max-path-length", f"{max(max_path_length, 0.0):g}"])
+             "--max-path-length", f"{max(max_path_length, 0.0):g}", *nov_args])
         if result.returncode == 0:
             return True
         log(f"attempt {attempt} failed (exit code {result.returncode})")
@@ -1091,6 +1113,7 @@ def deploy_terrain_map(node: PoseWatcher, tm_cfg: dict, bag_dir: Path, label: st
     secs = time.monotonic() - t0
     if status == "ok":
         push_model_path(node, out)
+        tm_cfg["current"] = out           # the deployed model (gp_novel's command predictor)
         if first:
             push_dynamics_mode(node, "neural_network")
         reload_controller(node)
@@ -1229,7 +1252,7 @@ def main():
                              "angular slip ratios, refit every trial. Takes over from --terrain-nn "
                              "if both are set. Default: false")
     parser.add_argument("--waypoint-mode", default="gp",
-                        choices=["gp", "spiral", "lawnmower", "gp_dyn", "dyn"],
+                        choices=["gp", "spiral", "lawnmower", "gp_dyn", "dyn", "gp_novel"],
                         help="How each trial's goal is chosen: gp = gp_explorer_gpu.py's "
                              "information-based goal (default); spiral = the next leg of a spiral "
                              "around --spiral-centre (see nav2_stack/spiral.py): one bag per leg, "
@@ -1239,7 +1262,13 @@ def main():
                              "then --dyn-ratio dynamics-exploration trajectories (one held [vx, wz] "
                              "command each, nav2_stack/dynamics_explorer.py) in their own bag "
                              "dyn_NN; dyn = dynamics-exploration trajectories only, "
-                             "--dyn-block-size per bag dyn_NN (one trial)")
+                             "--dyn-block-size per bag dyn_NN (one trial); gp_novel = gp, but "
+                             "goals scored by coverage and how new the dynamics-model inputs along "
+                             "the path would be (--gp-novelty-weight; nav2_stack/command_novelty.py)")
+    parser.add_argument("--gp-novelty-weight", default=0.5, type=float,
+                        help="waypoint-mode gp_novel: weight of the novelty term; score = "
+                             "(1 - w) x coverage + w x novelty, both rescaled 0..1 over the "
+                             "candidates. Default 0.5 (1:1)")
     parser.add_argument("--dyn-select", default="cosine", choices=["cosine", "distance", "random"],
                         help="waypoint-mode gp_dyn / dyn: how the command is chosen among the "
                              "feasible ones: cosine = least similar (cosine) to the NN inputs "
@@ -1608,6 +1637,22 @@ def main():
         return None
     dyn_terrain = ((fs_cfg is not None and (fs_cfg["terrain"] or fs_cfg["terrain_gp"]))
                    or (retrain_cfg is not None and retrain_cfg["terrain"]))
+
+    def controller_model():
+        """gp_novel: the dynamics model the controller runs right now (None = kinematics): the
+        deployed from-scratch checkpoint (None in the bootstrap), the fixed terrain model's
+        current map, retrain_dynamics' checkpoint, or the yaml's default model."""
+        if fs_cfg is not None:
+            return fs_cfg["current_weights_path"]
+        if tm_cfg is not None:
+            return tm_cfg.get("current")
+        if retrain_cfg is not None and retrain_cfg.get("current_weights_path") is not None:
+            return retrain_cfg["current_weights_path"]
+        if parsed["dynamics_mode"] == "neural_network":
+            return (Path(get_package_share_directory("nav2_mppi_controller")) / "models" / "ar_mlp"
+                    / f"mlp{parsed['nn_hidden_width']}_ar_velocity_teacher.pt")
+        return None
+    novelty_terrain = dyn_terrain or tm_cfg is not None
     if args.waypoint_mode in ("gp_dyn", "dyn"):
         from nav2_stack.dynamics_explorer import DynamicsExplorer, MIN_CLEARANCE, ABORT_CLEARANCE
         explorer = DynamicsExplorer(pose_node, escaper, bag_dir, parsed["fmean"], parsed["fstd"],
@@ -1966,8 +2011,13 @@ def main():
                         early_clr = args.early_goal_clearance
                         log(f"{traj_name}: early NN trial -- GP goals >= {early_clr:g} m from "
                             f"walls and craters")
+                    novelty = None
+                    if args.waypoint_mode == "gp_novel":
+                        novelty = dict(weight=args.gp_novelty_weight, model=controller_model(),
+                                       history=parsed["nn_history_steps"], terrain=novelty_terrain,
+                                       fmean=parsed["fmean"], fstd=parsed["fstd"])
                     if not run_gp_explorer(gp_explorer_path, bag_dir, traj_name, early_clr,
-                                           args.gp_max_path_length):
+                                           args.gp_max_path_length, novelty):
                         sys.exit(f"FATAL: gp_explorer_gpu.py failed {GP_EXPLORER_MAX_ATTEMPTS} "
                                  f"times for {traj_name} -- aborting entire run")
                     goal_xy = read_goal_xy(pose_csv)
